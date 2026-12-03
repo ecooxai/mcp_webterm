@@ -41,3 +41,6 @@ pub mod call_context;
 pub mod output_preview;
 
 pub mod autoboot;
+
+#[cfg(target_os = "linux")]
+mod computer_use;

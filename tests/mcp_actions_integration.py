@@ -34,7 +34,7 @@ async def verify(url, token, workspace):
         assert "1,000 words" in init.instructions and "8 KiB" in init.instructions and "--full" not in init.instructions
         await client.send_ping()
         tools = {tool.name: tool for tool in (await client.list_tools()).tools}
-        assert set(tools) == {"webterm", "get_image", "get_textfiles", "get_audios"}
+        assert set(tools) == {"webterm", "get_image", "get_textfiles", "get_audios", "computer_use"}
         assert tools["webterm"].inputSchema["required"] == ["action"]
         assert set(tools["webterm"].inputSchema["properties"]["action"]["enum"]) == {
             "bash", "python", "read", "type", "destroy"

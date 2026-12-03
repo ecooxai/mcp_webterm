@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.15 - 2026-12-03
+
+- Add the Linux X11 MCP `computer_use` tool with configurable displays, JPEG screenshots, pointer movement, clicks, scrolling, curved dragging, and keyboard chords.
+- Return a JPEG one second after each action and guide MCP clients to reuse it as their next view. Ordered clicks can act on multiple known targets in one request.
+- Speed up JPEG preparation for common X11 TrueColor displays and redact typed desktop text from MCP call logs.
+- Package the current `main` line for Linux x86_64. The earlier `v0.2.14` release is from a separate line of development.
+
 ## 0.2.6 - 2026-10-10
 
 - `/log` shows the webterm `cmd` under each webterm call title and the file path under each `get_image` title.

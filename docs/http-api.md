@@ -329,3 +329,41 @@ Example: `get_image({"workspace_id":"/home/dev/project/app","path":"screenshot.p
 Image data is sent in the native image block, never clipped by the 2000-character
 text preview. `/log` retains metadata and an explicit binary-omission marker,
 not megabytes of base64; regular tool input/output logging is unchanged.
+
+## Linux desktop input with `computer_use`
+
+`computer_use` uses the same MCP authentication as the other tools. It connects
+to the local X11 display `:0` by default. Supply a local display number and
+optional screen, such as `:1` or `:1.0`, to select another display. Run WebTerm
+as a user authorized to connect to that X server, with the session's
+`XAUTHORITY` when needed. Input requires the XTEST extension.
+
+Every successful call returns one full-resolution `image/jpeg` MCP content
+block and structured `display`, `width`, `height`, and `bytes` fields. The
+server waits one second after the action finishes before capturing the image.
+Use each returned JPEG as the next view of the desktop. Call `screenshot` for
+the initial view or if the previous image is stale or missing. Coordinates are
+pixels from its top-left corner. Send one desktop call at a time.
+
+| Action | Arguments |
+| --- | --- |
+| `screenshot` | No action-specific arguments. |
+| `move` | `x`, `y` |
+| `click` | `x` and `y` with optional `count` (1–3), or `points` for 2–12 ordered click targets. Optional `button` (`left`, `middle`, or `right`). |
+| `scroll` | `direction` (`up`, `down`, `left`, or `right`), optional `ticks` (1–30), and optional `x` and `y` together |
+| `drag` | `path` of 2–64 `{"x": ..., "y": ...}` waypoints, optional `button` and `duration_ms` (50–3000) |
+| `type` | `text`, `keys`, or both. Text uses the base and Shift levels of the current X11 keymap and comes first. Keys accept one chord or an array sent in order, such as `["Ctrl+L", "Escape", "Meta+D"]`. `Meta` maps to `Super`. |
+
+Use `points` for known click targets when you can predict where each click goes
+without looking between clicks. One call clicks all targets in order and returns
+the JPEG one second after the last click.
+
+```json
+{"action":"click","points":[{"x":260,"y":279},{"x":420,"y":570}]}
+```
+
+For a curved drag, include at least one intermediate waypoint.
+
+```json
+{"action":"drag","display":":0","path":[{"x":100,"y":300},{"x":190,"y":210},{"x":290,"y":300}],"duration_ms":650}
+```

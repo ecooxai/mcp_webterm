@@ -118,7 +118,7 @@ try:
             time.sleep(.05)
     discovery=rpc('tools/list')
     tools=discovery['result']['tools']
-    check('terminal and file tools',[t['name'] for t in tools]==['webterm','get_image','get_textfiles','get_audios'])
+    check('terminal and file tools',[t['name'] for t in tools]==['webterm','get_image','get_textfiles','get_audios','computer_use'])
     check('required action parameter',tools[0]['inputSchema']['required']==['action'] and tools[0]['inputSchema']['properties']['action']['enum']==['bash','python','read','type','destroy'])
     check('conservative destructive annotation',tools[0]['annotations']['destructiveHint'] is True and tools[0]['annotations']['readOnlyHint'] is False)
     init=rpc('initialize',{'protocolVersion':'2025-11-25','clientInfo':{'name':'test','version':'1'},'capabilities':{}})

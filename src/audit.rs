@@ -172,7 +172,15 @@ fn begin_at(
 ) -> Result<i64> {
     let p = params.cloned().unwrap_or_default();
     let args = p.get("arguments").cloned().unwrap_or(json!({}));
-    let original_args = args.clone();
+    let input_size = args.to_string().len() as i64;
+    let mut original_args = args.clone();
+    if p.get("name").and_then(Value::as_str) == Some("computer_use")
+        && let Some(text) = original_args
+            .as_object_mut()
+            .and_then(|args| args.get_mut("text"))
+    {
+        *text = json!("[redacted]");
+    }
     // Derive attribution separately; never inject inferred fields into logged inputs.
     // Derive attribution from the same validated grammar without executing payloads.
     let mut args = args;
@@ -231,7 +239,7 @@ fn begin_at(
         let (id, name) = touch_task(&tx, &task, started)?;
         (Some(id), name)
     };
-    tx.execute("INSERT INTO calls(started_ms,status,tool,task,summary,workspace,input_size,arguments,task_id) VALUES(?1,'running',?2,?3,?4,?5,?6,?7,?8)",params![started,tool,task,get("summary"),get("workspace_id"),original_args.to_string().len() as i64,encoded(config,&original_args),task_id])?;
+    tx.execute("INSERT INTO calls(started_ms,status,tool,task,summary,workspace,input_size,arguments,task_id) VALUES(?1,'running',?2,?3,?4,?5,?6,?7,?8)",params![started,tool,task,get("summary"),get("workspace_id"),input_size,encoded(config,&original_args),task_id])?;
     let id = tx.last_insert_rowid();
     tx.commit()?;
     Ok(id)

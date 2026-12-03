@@ -17,7 +17,9 @@ Use `webterm` with `action` set to `bash`, `python`, `read`, `type`, or
 Read returns up to the latest 1,000 words, capped at 8 KiB. Pass a `filter` such as
 `grep -nF 'error'` to search the full retained text before that limit.
 Type accepts literal text and key chords. The server also advertises
-`get_image`, `get_textfiles`, and `get_audios` for workspace files.
+`get_image`, `get_textfiles`, and `get_audios` for workspace files. On Linux,
+[`computer_use`](docs/http-api.md#linux-desktop-input-with-computer_use) controls a
+local X11 desktop and returns a JPEG after each action.
 See the [tool and CLI guide](docs/webterm-command.md) for examples and limits.
 Refresh client discovery after upgrading.
 

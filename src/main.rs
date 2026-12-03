@@ -1,8 +1,12 @@
-use std::path::PathBuf;
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use serde::Serialize;
+use tokio::process::{Child, Command as ProcessCommand};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 use webterm::{
@@ -15,7 +19,12 @@ use webterm::{
 };
 
 #[derive(Parser)]
-#[command(name = "webterm", version = VERSION, about = "Persistent named terminal workspaces")]
+#[command(
+    name = "webterm",
+    version = VERSION,
+    about = "Persistent named terminal workspaces",
+    after_help = "Run without a subcommand to start the web server and native PTY runtime."
+)]
 struct Cli {
     /// Configuration TOML file. WEBTERM_CONFIG is also supported.
     #[arg(long, global = true)]
@@ -185,12 +194,25 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let mut config = Config::load(cli.config.as_deref())?;
     config.web_password = cli.passwd;
-    match cli.command.unwrap_or(Command::Tui) {
-        Command::Serve => serve(config).await,
+    let Some(command) = cli.command else {
+        let executable = std::env::current_exe().context("locate the webterm binary")?;
+        let mut runtime = ProcessCommand::new(executable);
+        if let Some(path) = cli.config {
+            runtime.arg("--config").arg(path);
+        }
+        runtime
+            .arg("runtime")
+            .env_remove("WEBTERM_PASSWORD")
+            .kill_on_drop(true);
+        return serve(config, Some(runtime)).await;
+    };
+    match command {
+        Command::Serve => serve(config, None).await,
         Command::Runtime => {
             config.ensure_state_dirs()?;
             runtime::serve(
                 &config.runtime_socket,
+                &config.database_path,
                 runtime::RuntimeOptions::from_config(&config),
             )
         }
@@ -457,7 +479,7 @@ fn reconcile_all(database: &Database, manager: &TerminalManager) -> Result<()> {
             "stopped"
         };
         if terminal.status != actual {
-            database.set_terminal_status(terminal.id, actual)?;
+            database.reconcile_terminal_status(&terminal, actual)?;
         }
     }
     Ok(())
@@ -491,7 +513,53 @@ fn print_terminal(terminal: &Terminal, json: bool) -> Result<()> {
     Ok(())
 }
 
-async fn serve(config: Config) -> Result<()> {
+async fn ensure_runtime(mut command: ProcessCommand, socket: &Path) -> Result<Option<Child>> {
+    let client = runtime::RuntimeClient::new(socket)?;
+    if runtime_ready(&client).await? {
+        info!(socket = %socket.display(), "using existing WebTerm runtime");
+        return Ok(None);
+    }
+
+    let mut child = command.spawn().context("start WebTerm runtime")?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(status) = child.try_wait().context("check WebTerm runtime")? {
+            bail!("WebTerm runtime exited during startup ({status})");
+        }
+        if runtime_ready(&client).await? {
+            return Ok(Some(child));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            bail!("WebTerm runtime did not start at {}", socket.display());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+async fn runtime_ready(client: &runtime::RuntimeClient) -> Result<bool> {
+    let client = client.clone();
+    tokio::task::spawn_blocking(move || client.stats().is_ok())
+        .await
+        .context("probe WebTerm runtime")
+}
+
+async fn serve(mut config: Config, runtime: Option<ProcessCommand>) -> Result<()> {
+    let generated_password = if runtime.is_some() {
+        if config.workspace_roots.is_empty() {
+            let root = std::env::current_dir().context("resolve startup workspace root")?;
+            config.workspace_roots.push(root);
+        }
+        if config.web_password.is_none() && config.web_password_hash_file.is_none() {
+            let password = uuid::Uuid::new_v4().simple().to_string();
+            config.web_password = Some(password.clone());
+            Some(password)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     config.ensure_state_dirs()?;
     webterm::db::ensure_default_workspace_folder(&config)?;
 
@@ -506,12 +574,19 @@ async fn serve(config: Config) -> Result<()> {
         .await
         .with_context(|| format!("bind URL proxy {proxy_addr}"))?;
 
-    info!(address = %config.listen, version = VERSION, "webterm listening");
-    info!(address = %proxy_listener.local_addr()?, "webterm URL proxy listening");
-
     let autoboot_config = config.clone();
     let web_router = web::router(config)?;
     let proxy_router = webterm::generic_proxy::router()?;
+    let mut runtime = match runtime {
+        Some(command) => ensure_runtime(command, &autoboot_config.runtime_socket).await?,
+        None => None,
+    };
+
+    info!(address = %listener.local_addr()?, version = VERSION, "webterm listening");
+    info!(address = %proxy_listener.local_addr()?, "webterm URL proxy listening");
+    if let Some(password) = generated_password {
+        eprintln!("WebTerm password for this run: {password}");
+    }
 
     let web_task = tokio::spawn(async move { axum::serve(listener, web_router).await });
     let proxy_task = tokio::spawn(async move {
@@ -534,7 +609,21 @@ async fn serve(config: Config) -> Result<()> {
             result.context("join URL proxy server")?
                 .context("URL proxy server")
         }
-        _ = shutdown_signal() => Ok(()),
+        result = async {
+            match &mut runtime {
+                Some(child) => child.wait().await,
+                None => std::future::pending().await,
+            }
+        } => {
+            let status = result.context("wait for WebTerm runtime")?;
+            bail!("WebTerm runtime exited ({status})");
+        }
+        _ = shutdown_signal() => {
+            if let Some(child) = &mut runtime {
+                child.kill().await.context("stop WebTerm runtime")?;
+            }
+            Ok(())
+        },
     }
 }
 

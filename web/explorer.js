@@ -836,7 +836,7 @@
         `Viewer${history.size ? ` · ${history.size}` : ""}`;
       viewerTab.setAttribute("aria-selected", String(viewerActive));
       viewerTab.tabIndex = 0;
-      ctx.elements.terminalTabs.append(viewerTab);
+      if (!viewerTab.isConnected) ctx.elements.terminalTabs.append(viewerTab);
     }
     if (viewerActive)
       for (const tab of ctx.elements.terminalTabs.querySelectorAll(

@@ -3,6 +3,7 @@
 
   const API_ROOT = "/api/v1";
   const RECONNECT_MAX_MS = 15_000;
+  const RECENT_WORKSPACE_LIMIT = 5;
   const METRICS_INTERVAL_MS = 5_000;
   const METRICS_REQUEST_TIMEOUT_MS = 10_000;
   const METRICS_STALE_MS = 15_000;
@@ -18,6 +19,7 @@
 
   const elements = {};
   const state = {
+    recentWorkspaces: readRecentWorkspaces(),
     lastTerminalByWorkspace: (() => { try { return JSON.parse(localStorage.getItem("webterm.lastTerminalByWorkspace") || "{}") || {}; } catch { return {}; } })(),
     csrf: "",
     authenticated: false,
@@ -56,9 +58,9 @@
     const ids = [
       "login-view", "login-form", "password", "password-toggle", "login-error", "login-submit", "login-status",
       "app-view", "drawer-open", "drawer-scrim", "sidebar", "active-workspace", "active-terminal", "active-backend",
-      "connection-chip", "connection-label", "logout-button", "workspace-create", "workspace-list",
+      "connection-chip", "connection-label", "logout-button", "workspace-create", "workspace-select", "workspace-list",
       "nav-empty", "refresh-button", "refresh-status", "terminal-panel", "terminal-empty",
-      "empty-open-drawer", "terminal-tabs", "terminal-add-tab", "terminal-mount", "new-output-button", "terminal-announcer", "accessory-bar",
+      "empty-open-drawer", "terminal-tabbar", "terminal-tabs", "terminal-tab-items", "terminal-overflow", "terminal-add-tab", "terminal-mount", "new-output-button", "terminal-announcer", "accessory-bar",
       "status-bar", "system-metrics", "cpu-metric", "memory-metric", "metrics-freshness",
       "ctrl-key", "mouse-mode-key", "copy-key", "paste-key", "action-dialog", "action-form", "dialog-eyebrow", "dialog-title",
       "dialog-copy", "dialog-fields", "dialog-error", "dialog-submit", "dialog-cancel", "dialog-close", "toast",
@@ -81,11 +83,16 @@
     elements.emptyOpenDrawer.addEventListener("click", openNavigation);
     elements.refreshButton.addEventListener("click", () => refreshWorkspaces(true));
     elements.workspaceCreate.addEventListener("click", (event) => openDialog("workspace-create", null, event.currentTarget));
+    elements.workspaceSelect.addEventListener("change", () => activateWorkspace(elements.workspaceSelect.value));
     elements.workspaceList.addEventListener("click", handleNavigationClick);
     elements.workspaceList.addEventListener("dblclick", handleNavigationDoubleClick);
-    elements.terminalTabs.addEventListener("click", (event) => {
+    elements.terminalTabItems.addEventListener("click", (event) => {
       const tab = event.target.closest("[data-terminal-id]");
       if (tab) selectTerminal(tab.dataset.terminalId);
+    });
+    elements.terminalOverflow.addEventListener("change", () => {
+      const id = elements.terminalOverflow.value;
+      if (id) selectTerminal(id);
     });
     elements.terminalAddTab.addEventListener("click", (event) => {
       const terminal = state.terminals.get(state.activeId);
@@ -118,10 +125,14 @@
     window.visualViewport?.addEventListener("scroll", scheduleViewportSync);
 
     if (window.ResizeObserver) {
-      const observer = new ResizeObserver(() => fitActiveTerminal());
+      const observer = new ResizeObserver(() => {
+        renderTerminalTabStrip();
+        fitActiveTerminal();
+      });
       observer.observe(elements.terminalPanel);
     }
 
+    new MutationObserver(renderTerminalTabStrip).observe(elements.terminalTabs, { childList: true });
     syncVisualViewport();
     boot();
   }
@@ -188,6 +199,21 @@
       const value = JSON.parse(localStorage.getItem("webterm.activeView") || "{}") || {};
       return { workspace: value.workspace ? String(value.workspace) : null, terminal: value.terminal ? String(value.terminal) : null };
     } catch { return { workspace: null, terminal: null }; }
+  }
+
+  function readRecentWorkspaces() {
+    try {
+      const ids = JSON.parse(localStorage.getItem("webterm.recentWorkspaces") || "[]");
+      if (Array.isArray(ids)) return ids.map(String).slice(0, RECENT_WORKSPACE_LIMIT);
+    } catch {}
+    return [];
+  }
+
+  function rememberWorkspace(id) {
+    if (state.recentWorkspaces[0] === id) return;
+    state.recentWorkspaces = [id, ...state.recentWorkspaces.filter((recent) => recent !== id)]
+      .slice(0, RECENT_WORKSPACE_LIMIT);
+    try { localStorage.setItem("webterm.recentWorkspaces", JSON.stringify(state.recentWorkspaces)); } catch {}
   }
 
   function saveActiveView(workspace, terminal) {
@@ -264,6 +290,8 @@
     state.activePathStickToEnd = true;
     elements.terminalMount.replaceChildren();
     elements.workspaceList.replaceChildren();
+    renderWorkspaceSelect();
+    renderTerminalTabs();
     updateConnectionStatus();
   }
 
@@ -457,6 +485,7 @@
         id,
         name: String(rawWorkspace.name ?? `Workspace ${id}`),
         path: String(rawWorkspace.path ?? ""),
+        createdAt: Number(rawWorkspace.created_at ?? rawWorkspace.createdAt ?? 0),
         terminals: rawTerminals.map((rawTerminal) => normalizeTerminal(rawTerminal, id)),
       };
 
@@ -573,6 +602,7 @@
   }
 
   function renderNavigation() {
+    renderWorkspaceSelect();
     patchKeyedList(
       elements.workspaceList,
       state.workspaces,
@@ -583,23 +613,82 @@
     elements.navEmpty.hidden = state.workspaces.length !== 0;
   }
 
-  function renderTerminalTabs() {
-    const active = state.terminals.get(state.activeId);
-    const workspace = active?.workspace
+  function renderWorkspaceSelect() {
+    const byId = new Map(state.workspaces.map((workspace) => [workspace.id, workspace]));
+    const recentIds = new Set(state.recentWorkspaces.filter((id) => byId.has(id)));
+    const newest = state.workspaces.filter((workspace) => !recentIds.has(workspace.id))
+      .sort((a, b) => b.createdAt - a.createdAt || Number(b.id) - Number(a.id));
+    for (const workspace of newest.slice(0, RECENT_WORKSPACE_LIMIT - recentIds.size)) {
+      recentIds.add(workspace.id);
+    }
+    const options = [
+      { id: "", name: "Select a workspace", path: "" },
+      ...Array.from(recentIds, (id) => byId.get(id)),
+      ...state.workspaces.filter((workspace) => !recentIds.has(workspace.id)),
+    ];
+    patchKeyedList(elements.workspaceSelect, options, (workspace) => workspace.id,
+      () => document.createElement("option"), (option, workspace) => {
+        option.value = workspace.id;
+        if (option.textContent !== workspace.name) option.textContent = workspace.name;
+        option.title = workspace.path;
+        option.disabled = option.hidden = !workspace.id;
+      });
+    const opened = state.activeId || state.recentWorkspaces.includes(state.activeWorkspaceId);
+    elements.workspaceSelect.value = opened ? state.activeWorkspaceId : "";
+    elements.workspaceSelect.hidden = state.workspaces.length === 0;
+  }
+
+  function tabWorkspace() {
+    return state.terminals.get(state.activeId)?.workspace
       || state.workspaces.find((item) => item.id === state.activeWorkspaceId)
       || state.workspaces[0];
-    const terminals = orderedTerminals(workspace?.terminals || []);
-    patchKeyedList(
-      elements.terminalTabs,
-      terminals,
-      (terminal) => terminal.id,
-      createTerminalTab,
-      updateTerminalTab,
-    );
+  }
+
+  function renderTerminalTabs() {
+    const workspace = tabWorkspace();
     elements.terminalAddTab.hidden = !workspace || !can("terminal", "create");
     elements.terminalAddTab.setAttribute("aria-label", workspace ? `New terminal in ${workspace.name}` : "New terminal");
     window.WebTermExplorer?.updateTabs();
     window.WebTermTools?.updateTabs();
+    renderTerminalTabStrip();
+  }
+
+  function renderTerminalTabStrip() {
+    const terminals = orderedTerminals(tabWorkspace()?.terminals || []);
+    const style = getComputedStyle(elements.terminalTabbar);
+    const minWidth = parseFloat(style.getPropertyValue("--terminal-tab-min"));
+    const overflowWidth = parseFloat(style.getPropertyValue("--terminal-overflow-width"));
+    const utilityWidth = Array.from(elements.terminalTabs.children)
+      .filter((node) => node !== elements.terminalTabItems)
+      .reduce((width, node) => width + node.getBoundingClientRect().width, 0);
+    const available = elements.terminalTabbar.clientWidth - elements.terminalAddTab.offsetWidth - utilityWidth;
+    const needsOverflow = terminals.length * minWidth > available;
+    const count = Math.max(0, Math.floor((available - (needsOverflow ? overflowWidth : 0)) / minWidth));
+    const visible = terminals.slice(0, count);
+    const active = terminals.find((terminal) => terminal.id === state.activeId);
+    if (visible.length && active && !visible.includes(active)) {
+      // A hidden running terminal can only replace another running terminal.
+      visible[visible.length - 1] = active;
+    }
+    const shown = new Set(visible.map((terminal) => terminal.id));
+    const overflow = terminals.filter((terminal) => !shown.has(terminal.id));
+    patchKeyedList(elements.terminalTabItems, visible, (terminal) => terminal.id, createTerminalTab, updateTerminalTab);
+    const selectedTab = elements.terminalTabItems.querySelector('[aria-selected="true"]');
+    if (!selectedTab && elements.terminalTabItems.firstElementChild) {
+      elements.terminalTabItems.firstElementChild.tabIndex = 0;
+    }
+    const placeholder = { id: "", name: active && !shown.has(active.id) ? active.name : "More" };
+    patchKeyedList(elements.terminalOverflow, [placeholder, ...overflow], (terminal) => terminal.id,
+      () => document.createElement("option"), (option, terminal) => {
+        option.value = terminal.id;
+        const label = terminal.id
+          ? terminalAccessibleName(terminal, state.sessions.get(terminal.id)?.unread)
+          : terminal.name;
+        if (option.textContent !== label) option.textContent = label;
+        option.disabled = !terminal.id;
+      });
+    elements.terminalOverflow.value = "";
+    elements.terminalOverflow.hidden = overflow.length === 0;
   }
 
   function createTerminalTab(terminal, key) {
@@ -618,7 +707,7 @@
   }
 
   function updateTerminalTab(tab, terminal) {
-    const selected = state.activeId === terminal.id;
+    const selected = state.activeId === terminal.id && !window.WebTermExplorer?.isViewerActive() && !window.WebTermTools?.isWebviewActive();
     const unread = state.sessions.get(terminal.id)?.unread || false;
     tab.dataset.terminalId = terminal.id;
     tab.setAttribute("aria-selected", String(selected));
@@ -640,7 +729,10 @@
     for (const item of items) {
       const key = String(keyFor(item));
       let node = existing.get(key);
-      if (!node) node = createNode(item, key);
+      if (!node) {
+        node = createNode(item, key);
+        node.dataset.key = key;
+      }
       updateNode(node, item);
       keep.add(key);
       // Only move nodes that are out of order: re-attaching resets scroll positions.
@@ -854,7 +946,7 @@
     const lastId = state.lastTerminalByWorkspace[workspace.id];
     const last = workspace.terminals.find((terminal) => terminal.id === lastId);
     if (last) selectTerminal(last.id);
-    else enterWorkspace(workspace.id);
+    else enterWorkspace(workspace.id, true);
     // Reflect activation immediately even while a terminal is being created.
     renderNavigation();
   }
@@ -869,6 +961,7 @@
     const workspace = state.workspaces.find((item) => item.id === String(id));
     if (!workspace) return;
     state.activeWorkspaceId = workspace.id;
+    rememberWorkspace(workspace.id);
     saveActiveView(workspace.id, null);
     const running = workspace.terminals.find((terminal) => terminal.status === "running");
     if (running) {
@@ -895,7 +988,7 @@
       });
       await refreshWorkspaces(false);
       const terminalId = body?.terminal?.id;
-      if (terminalId !== undefined) selectTerminal(String(terminalId));
+      if (terminalId !== undefined && state.activeWorkspaceId === id) selectTerminal(String(terminalId));
     } catch (error) {
       if (error.status !== 401) {
         showToast(`${friendlyError(error, "Unable to start term1.")} Select the workspace to retry.`);
@@ -939,6 +1032,7 @@
     if (state.activeId !== terminal.id) window.WebTermLinks.hide();
     state.activeId = terminal.id;
     state.activeWorkspaceId = terminal.workspaceId;
+    rememberWorkspace(terminal.workspaceId);
     rememberTerminal(terminal);
     elements.terminalEmpty.hidden = true;
     let session = state.sessions.get(terminal.id);

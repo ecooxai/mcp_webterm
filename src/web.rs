@@ -488,6 +488,7 @@ struct WorkspaceTree {
     id: i64,
     name: String,
     path: std::path::PathBuf,
+    created_at: i64,
     terminals: Vec<BrowserTerminal>,
 }
 
@@ -1612,9 +1613,9 @@ fn api_error(error: anyhow::Error) -> Response {
 fn load_workspace_tree(config: &Config) -> Result<Vec<WorkspaceTree>> {
     let database = Database::open_config(config)?;
     let manager = TerminalManager::new(config)?;
-    let mut terminals = database.list_terminals(None)?;
+    let terminals = database.list_terminals(None)?;
     let live = manager.live_sessions(terminals.iter().map(|t| t.tmux_session.as_str()))?;
-    for terminal in &mut terminals {
+    for terminal in &terminals {
         let status = if live.get(&terminal.tmux_session).copied().unwrap_or(false) {
             "running"
         } else if terminal.status == "starting"
@@ -1625,9 +1626,11 @@ fn load_workspace_tree(config: &Config) -> Result<Vec<WorkspaceTree>> {
             "stopped"
         };
         if terminal.status != status {
-            *terminal = database.set_terminal_status(terminal.id, status)?;
+            database.reconcile_terminal_status(terminal, status)?;
         }
     }
+    database.delete_expired_stopped_terminals()?;
+    let terminals = database.list_terminals(None)?;
     Ok(database
         .list_workspaces()?
         .into_iter()
@@ -1647,6 +1650,7 @@ fn workspace_tree(workspace: Workspace, terminals: Vec<Terminal>) -> WorkspaceTr
         id: workspace.id,
         name: workspace.name,
         path: workspace.path,
+        created_at: workspace.created_at,
         terminals: terminals.iter().map(browser_terminal).collect(),
     }
 }

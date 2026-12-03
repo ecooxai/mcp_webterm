@@ -323,7 +323,7 @@
       return;
     }
     webviewTab.setAttribute("aria-selected", String(webviewActive));
-    ctx.elements.terminalTabs.append(webviewTab);
+    if (!webviewTab.isConnected) ctx.elements.terminalTabs.append(webviewTab);
     if (webviewActive) {
       for (const tab of ctx.elements.terminalTabs.querySelectorAll("[data-terminal-id], #file-viewer-tab")) {
         tab.setAttribute("aria-selected", "false");

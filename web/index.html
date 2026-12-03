@@ -71,6 +71,7 @@
             </div>
             <button id="workspace-create" class="icon-button capability-control" type="button" aria-label="Add workspace" title="Add workspace" hidden>+</button>
           </div>
+          <select id="workspace-select" class="workspace-select" aria-label="Switch workspace" hidden></select>
           <div id="workspace-list" class="workspace-list" role="tree" aria-label="Workspaces and terminals"></div>
           <div id="nav-empty" class="nav-empty" hidden>
             <p>No workspaces yet.</p>
@@ -83,9 +84,14 @@
         </aside>
 
         <section id="terminal-panel" class="terminal-panel" aria-label="Terminal" tabindex="-1">
-          <div class="terminal-tabbar">
-            <div id="terminal-tabs" class="terminal-tabs" role="tablist" aria-label="Open terminals"></div>
+          <div id="terminal-tabbar" class="terminal-tabbar">
+            <div id="terminal-tabs" class="terminal-tabs" role="tablist" aria-label="Open terminals">
+              <div id="terminal-tab-items" class="terminal-tab-items" role="presentation"></div>
+            </div>
             <button id="terminal-add-tab" class="terminal-add-tab" type="button" aria-label="New terminal" title="New terminal" hidden>+</button>
+            <select id="terminal-overflow" class="terminal-overflow" aria-label="More terminals" hidden>
+              <option value="">More</option>
+            </select>
           </div>
           <div id="terminal-empty" class="terminal-empty">
             <div class="empty-prompt" aria-hidden="true">$</div>

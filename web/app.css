@@ -358,6 +358,17 @@ input:hover { border-color: #4a596e; }
 
 .sidebar h2 { margin: 0; font-size: 17px; letter-spacing: -.02em; }
 
+.workspace-select {
+  min-height: 36px;
+  margin: 0 12px 8px;
+  padding: 0 8px;
+  border: 1px solid var(--line-strong);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+}
+
 .workspace-list {
   flex: 1 1 auto;
   min-height: 0;
@@ -510,6 +521,8 @@ input:hover { border-color: #4a596e; }
 }
 
 .terminal-tabbar {
+  --terminal-tab-min: 120px;
+  --terminal-overflow-width: 76px;
   position: absolute;
   z-index: 10;
   inset: 0 0 auto;
@@ -520,28 +533,48 @@ input:hover { border-color: #4a596e; }
   background: #151d29;
 }
 
-.terminal-tabs {
+.terminal-tabs,
+.terminal-tab-items {
   display: flex;
+  flex: 1 1 0;
   min-width: 0;
-  flex: 1 1 auto;
   align-items: stretch;
-  overflow-x: auto;
-  scrollbar-width: none;
 }
 
-.terminal-tabs::-webkit-scrollbar { display: none; }
+.terminal-tabs { overflow: hidden; }
+
+.terminal-tabs > .terminal-tab {
+  flex: 0 0 90px;
+  min-width: 0;
+  padding: 0 8px;
+  white-space: nowrap;
+}
+
+.terminal-tabs > .webview-tab { order: 1; }
+
+.terminal-overflow {
+  flex: 0 0 var(--terminal-overflow-width);
+  width: var(--terminal-overflow-width);
+  min-width: 0;
+  padding: 0 6px;
+  border: 0;
+  border-left: 1px solid #344154;
+  background: #1b2533;
+  color: #d3dbe7;
+  cursor: pointer;
+  font: inherit;
+}
 
 .terminal-tab {
   position: relative;
   display: flex;
-  min-width: 120px;
+  min-width: var(--terminal-tab-min);
   max-width: 220px;
   min-height: 46px;
   flex: 0 1 180px;
   align-items: center;
   gap: 8px;
   padding: 0 14px;
-  border: 0;
   border: 0;
   border-right: 1px solid #344154;
   background: #1b2533;
@@ -931,8 +964,9 @@ dialog.is-folder-picker { width: min(calc(100% - 28px), 640px); }
   .terminal-row,
   .terminal-select { min-height: 48px; }
 
-  .terminal-tabs { flex-basis: 110px; }
-  .terminal-tab { min-width: 104px; padding: 0 10px; }
+  .terminal-tabbar { --terminal-tab-min: 104px; }
+  .terminal-tabs > .terminal-tab { flex-basis: 76px; }
+  .terminal-tab { padding: 0 10px; }
   .new-output-button { bottom: 12px; right: 10px; min-height: 44px; }
 }
 

@@ -20,7 +20,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 signal-hook = "0.3"
 subtle = "2.6"
-tokio = { version = "1.47", features = ["macros", "net", "rt-multi-thread", "signal", "time", "io-util", "fs"] }
+tokio = { version = "1.47", features = ["macros", "net", "rt-multi-thread", "signal", "time", "io-util", "fs", "process"] }
 toml = "0.9"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

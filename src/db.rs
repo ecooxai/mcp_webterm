@@ -13,6 +13,8 @@ use crate::config::Config;
 
 const MIGRATION_1: &str = include_str!("../migrations/001_workspaces.sql");
 const MIGRATION_2: &str = include_str!("../migrations/002_terminals.sql");
+const MIGRATION_3: &str = include_str!("../migrations/003_terminal_stopped_at.sql");
+const STOPPED_TERMINAL_RETENTION_SECONDS: i64 = 5 * 60 * 60;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Workspace {
@@ -133,7 +135,7 @@ impl Database {
         let version: i64 = transaction
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .context("read database schema version")?;
-        if version > 2 {
+        if version > 3 {
             bail!("database schema version {version} is newer than this binary supports")
         }
         if version < 1 {
@@ -143,6 +145,10 @@ impl Database {
         if version < 2 {
             transaction.execute_batch(MIGRATION_2)?;
             transaction.pragma_update(None, "user_version", 2)?;
+        }
+        if version < 3 {
+            transaction.execute_batch(MIGRATION_3)?;
+            transaction.pragma_update(None, "user_version", 3)?;
         }
         transaction.commit().context("commit database migrations")?;
         Ok(())
@@ -469,6 +475,29 @@ impl Database {
         self.terminal_by_id(id)
     }
 
+    pub fn reconcile_terminal_status(&self, terminal: &Terminal, status: &str) -> Result<()> {
+        self.connection.execute(
+            "UPDATE terminals SET status = ?1, updated_at = ?2
+             WHERE id = ?3 AND tmux_session = ?4 AND status = ?5",
+            params![
+                status,
+                unix_timestamp()?,
+                terminal.id,
+                terminal.session_id(),
+                terminal.status
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn delete_expired_stopped_terminals(&self) -> Result<usize> {
+        let cutoff = unix_timestamp()?.saturating_sub(STOPPED_TERMINAL_RETENTION_SECONDS);
+        Ok(self.connection.execute(
+            "DELETE FROM terminals WHERE status = 'stopped' AND stopped_at <= ?1",
+            [cutoff],
+        )?)
+    }
+
     pub fn rename_terminal(&self, id: i64, name: &str) -> Result<Terminal> {
         validate_terminal_name(name)?;
         let changed = self
@@ -710,6 +739,35 @@ mod tests {
                 .status,
             "running"
         );
+    }
+
+    #[test]
+    fn stopped_terminal_retention_uses_stop_time_and_preserves_restarted_terminals() {
+        let temp = TempDir::new().unwrap();
+        let database = Database::open(&temp.path().join("state.db")).unwrap();
+        let workspace = database.create_workspace("First", temp.path()).unwrap();
+        let expired = database.reserve_terminal(workspace.id, "expired").unwrap();
+        let recent = database.reserve_terminal(workspace.id, "recent").unwrap();
+        let restarted = database.reserve_terminal(workspace.id, "restarted").unwrap();
+
+        let past = unix_timestamp().unwrap() - STOPPED_TERMINAL_RETENTION_SECONDS - 60;
+        database
+            .connection
+            .execute(
+                "UPDATE terminals SET status = 'stopped', updated_at = ?1 WHERE id IN (?2, ?3)",
+                params![past, expired.id, restarted.id],
+            )
+            .unwrap();
+        database.rename_terminal(expired.id, "renamed").unwrap();
+        database.set_terminal_status(expired.id, "stopped").unwrap();
+        database.set_terminal_status(recent.id, "stopped").unwrap();
+        database.set_terminal_status(restarted.id, "running").unwrap();
+        database.set_terminal_status(restarted.id, "stopped").unwrap();
+
+        assert_eq!(database.delete_expired_stopped_terminals().unwrap(), 1);
+        assert!(database.terminal_by_id(expired.id).is_err());
+        assert!(database.terminal_by_id(recent.id).is_ok());
+        assert!(database.terminal_by_id(restarted.id).is_ok());
     }
 
     #[test]

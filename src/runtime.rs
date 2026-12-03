@@ -1626,7 +1626,7 @@ fn broadcast(subscribers: &mut Vec<Subscriber>, event: RuntimeEvent) {
 }
 
 /// Run the native PTY daemon in the foreground.
-pub fn serve(socket: &Path, options: RuntimeOptions) -> Result<()> {
+pub fn serve(socket: &Path, database_path: &Path, options: RuntimeOptions) -> Result<()> {
     validate_socket_path(socket)?;
     raise_fd_limit();
     let (listener, _socket_guard) = bind_private_socket(socket)?;
@@ -1655,6 +1655,18 @@ pub fn serve(socket: &Path, options: RuntimeOptions) -> Result<()> {
             })
             .context("start idle terminal sweeper")?;
     }
+    let database_path = database_path.to_owned();
+    thread::Builder::new()
+        .name("stopped-terminal-cleanup".to_owned())
+        .spawn(move || loop {
+            if let Err(error) = crate::db::Database::open(&database_path)
+                .and_then(|database| database.delete_expired_stopped_terminals())
+            {
+                tracing::warn!(%error, "stopped terminal cleanup failed");
+            }
+            thread::sleep(Duration::from_secs(60));
+        })
+        .context("start stopped terminal cleanup")?;
     let active = Arc::new(AtomicUsize::new(0));
     loop {
         let (stream, _) = listener.accept().context("accept runtime connection")?;

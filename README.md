@@ -25,6 +25,14 @@ cargo test --locked -j 1
 cargo build --locked -j 1
 ```
 
+Run `webterm` to start the browser server and native PTY runtime together. Open
+`http://localhost:10000`. With no configured browser password, WebTerm prints a
+random password for that run. With no configured workspace roots, use the folder
+picker to add the directory you started WebTerm from or one of its subfolders.
+The launcher reuses a running native runtime at the configured socket. Stopping
+the launcher also stops a runtime it started. Use `webterm serve` and `webterm runtime`
+as separate services if terminals need to survive HTTP restarts.
+
 Copy `deploy/webterm.toml.example` to `/etc/webterm/`, create a mode-0600 token containing at least 24 random characters at `/etc/webterm/token`, install the binary at `/usr/local/bin/webterm`, and install `deploy/webterm-runtime.service` plus `deploy/webterm.service`. The native runtime has its own cgroup and owns every newly created PTY, so restarting the HTTP service only disconnects clients and does not kill their shells.
 
 `deploy/webterm-tmux.service` and `deploy/tmux.conf` are transitional compatibility for the two already-running `wt-` sessions. Keep that existing service running until those sessions are deliberately retired; WebTerm does not migrate their live processes, restart them, or create new tmux sessions. Do not restart the legacy service as part of this upgrade.
@@ -97,7 +105,7 @@ webterm --config /etc/webterm/webterm.toml terminal attach webterm shell
 webterm --config /etc/webterm/webterm.toml terminal stop webterm shell
 ```
 
-Run `webterm --config /etc/webterm/webterm.toml tui` (or omit the command) for the keyboard-and-mouse hierarchy. Arrow keys or `j`/`k` select rows, Enter attaches, clicking a workspace expands it, and clicking a running terminal attaches it. In a native raw attach, press Ctrl-] to detach without exiting the shell. `q` exits the hierarchy.
+Run `webterm --config /etc/webterm/webterm.toml tui` for the keyboard-and-mouse hierarchy. Arrow keys or `j`/`k` select rows, Enter attaches, clicking a workspace expands it, and clicking a running terminal attaches it. In a native raw attach, press Ctrl-] to detach without exiting the shell. `q` exits the hierarchy.
 
 ## Native runtime limits
 

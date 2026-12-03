@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.16 - 2026-12-03
 
 - Run up to eight ordered `computer_use` inputs per call and return one JPEG. Input calls default to a 150 ms settle delay, screenshot-only calls capture immediately, and `settle_ms` overrides either default.
 - Replay `computer_use` screenshots by task from the MCP log with original timing, playback, and scrubbing. Replay images share the log's authentication, load on demand, and use bounded binary storage.

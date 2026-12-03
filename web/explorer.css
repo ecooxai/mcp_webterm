@@ -586,6 +586,128 @@
   font-size: 11px;
   white-space: nowrap;
 }
+.tool-log-tabs {
+  display: flex;
+  flex: none;
+  gap: 18px;
+  padding: 0 24px;
+  border-bottom: 1px solid #25364d;
+}
+.tool-log-tab {
+  padding: 10px 2px;
+  border: 0;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: #9db4ce;
+  cursor: pointer;
+  font: inherit;
+  font-size: 13px;
+}
+.tool-log-tab[aria-selected="true"] {
+  border-bottom-color: #76ead0;
+  color: #e3efff;
+}
+.tool-log-panel {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+.computer-replay {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  padding: 16px 24px;
+}
+.computer-replay-toolbar {
+  display: flex;
+  gap: 10px;
+  align-items: center;
+  font-size: 13px;
+}
+.computer-replay-toolbar select {
+  flex: 1;
+  min-width: 0;
+  max-width: 560px;
+  min-height: 35px;
+  padding: 6px 10px;
+  border: 1px solid #304560;
+  border-radius: 6px;
+  background: #142235;
+  color: #d1e2f4;
+  font: inherit;
+}
+.computer-replay-status {
+  margin: 10px 0;
+  color: #9db4ce;
+  font-size: 12px;
+}
+.computer-replay-player {
+  display: flex;
+  flex: 1 0 auto;
+  flex-direction: column;
+  gap: 8px;
+}
+.computer-replay-viewport {
+  position: relative;
+  display: grid;
+  place-items: center;
+  flex: 1;
+  height: clamp(170px, 48dvh, 525px);
+  min-height: 170px;
+  overflow: hidden;
+  border: 1px solid #263950;
+  border-radius: 8px;
+  background: #080f19;
+}
+.computer-replay-frame {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  object-fit: contain;
+}
+.computer-replay-placeholder {
+  position: absolute;
+  margin: 12px;
+  padding: 8px 12px;
+  border-radius: 6px;
+  background: #080f19ed;
+  color: #b7cce4;
+  text-align: center;
+  font-size: 13px;
+}
+.computer-replay-progress {
+  width: 100%;
+  height: 28px;
+  margin: 0;
+  accent-color: #76ead0;
+  cursor: pointer;
+}
+.computer-replay-progress:disabled { cursor: default; }
+.computer-replay-controls,
+.computer-replay-metadata,
+.computer-replay-frame-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+}
+.computer-replay-controls .primary-button {
+  width: auto;
+  min-width: 74px;
+}
+.computer-replay-position,
+.computer-replay-metadata,
+.computer-replay-frame-status {
+  color: #a9bfd8;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+.computer-replay-position { margin-left: auto; }
+.computer-replay-frame-status { color: #ffc0b9; }
 .tool-log-filters {
   display: grid;
   grid-template-columns: 2fr 1.5fr 1fr 1fr 1.2fr auto;
@@ -790,6 +912,10 @@
   color: #8aabc7;
 }
 @media (max-width: 900px) {
+  .tool-log-tabs, .computer-replay {
+    padding-left: 16px;
+    padding-right: 16px;
+  }
   .tool-log-header {
     align-items: start;
     padding: 16px;

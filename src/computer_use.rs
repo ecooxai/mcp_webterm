@@ -23,6 +23,9 @@ pub const MAX_POINTS: usize = 64;
 pub const MAX_CLICK_POINTS: usize = 12;
 pub const MAX_TEXT: usize = 4096;
 pub const MAX_CHORDS: usize = 32;
+pub const MAX_ACTIONS: usize = 8;
+pub const DEFAULT_SETTLE_MS: u16 = 150;
+pub const MAX_SETTLE_MS: u16 = 3000;
 const MAX_PIXELS: usize = 32 * 1024 * 1024;
 
 #[derive(Clone, Copy, Deserialize)]
@@ -91,9 +94,93 @@ enum Chords {
     Multiple(Vec<String>),
 }
 
+enum Input {
+    Move(Point),
+    Click {
+        targets: Vec<Point>,
+        button: Button,
+    },
+    Scroll {
+        point: Option<Point>,
+        direction: Direction,
+        ticks: u8,
+    },
+    Drag {
+        path: Vec<Point>,
+        button: Button,
+        duration: u16,
+    },
+    Type {
+        text: Vec<TextStroke>,
+        chords: Vec<Vec<u8>>,
+        shift: Option<u8>,
+    },
+}
+
+struct TextStroke {
+    code: u8,
+    shifted: bool,
+    alphabetic: bool,
+}
+
+fn parse_arguments(arguments: Value) -> Result<(Vec<Action>, u16)> {
+    let Value::Object(mut arguments) = arguments else {
+        bail!("computer_use arguments must be an object");
+    };
+    let settle_ms = arguments
+        .remove("settle_ms")
+        .map(|value| {
+            serde_json::from_value::<u16>(value)
+                .ok()
+                .filter(|delay| *delay <= MAX_SETTLE_MS)
+                .with_context(|| {
+                    format!("settle_ms must be an integer between 0 and {MAX_SETTLE_MS}")
+                })
+        })
+        .transpose()?;
+    let actions = if let Some(actions) = arguments.remove("actions") {
+        ensure!(
+            arguments.is_empty(),
+            "actions cannot be combined with single-action fields"
+        );
+        let Value::Array(actions) = actions else {
+            bail!("actions must be an array");
+        };
+        ensure!(
+            (1..=MAX_ACTIONS).contains(&actions.len()),
+            "actions must contain 1–{MAX_ACTIONS} inputs"
+        );
+        actions
+            .into_iter()
+            .enumerate()
+            .map(|(index, value)| {
+                let action = serde_json::from_value(value)
+                    .with_context(|| format!("invalid actions[{index}]"))?;
+                ensure!(
+                    !matches!(action, Action::Screenshot {}),
+                    "actions[{index}] must be an input action"
+                );
+                Ok(action)
+            })
+            .collect::<Result<Vec<_>>>()?
+    } else {
+        let action = serde_json::from_value(Value::Object(arguments))
+            .context("invalid computer_use arguments")?;
+        match action {
+            Action::Screenshot {} => vec![],
+            _ => vec![action],
+        }
+    };
+    let settle_ms = settle_ms.unwrap_or(if actions.is_empty() {
+        0
+    } else {
+        DEFAULT_SETTLE_MS
+    });
+    Ok((actions, settle_ms))
+}
+
 pub fn execute(display: &str, arguments: Value) -> Result<Value> {
-    let action: Action =
-        serde_json::from_value(arguments).context("invalid computer_use arguments")?;
+    let (actions, settle_ms) = parse_arguments(arguments)?;
     let local_display = display
         .strip_prefix(':')
         .context("display must be a local X11 display such as :0 or :1.0")?;
@@ -113,22 +200,42 @@ pub fn execute(display: &str, arguments: Value) -> Result<Value> {
     let (conn, screen_num) = RustConnection::connect(Some(display))
         .with_context(|| format!("connect to X11 display {display}"))?;
     let screen = &conn.setup().roots[screen_num];
-    let geometry = conn.get_geometry(screen.root)?.reply()?;
-    let desktop = Desktop {
-        conn: &conn,
-        screen,
-        width: geometry.width,
-        height: geometry.height,
-    };
-    if !matches!(action, Action::Screenshot {}) {
+    if !actions.is_empty() {
+        let geometry = conn.get_geometry(screen.root)?.reply()?;
+        let desktop = Desktop {
+            conn: &conn,
+            screen,
+            width: geometry.width,
+            height: geometry.height,
+        };
+        let keyboard = actions
+            .iter()
+            .any(|action| matches!(action, Action::Type { .. }))
+            .then(|| Keyboard::read(&conn))
+            .transpose()?;
+        let inputs = actions
+            .into_iter()
+            .enumerate()
+            .map(|(index, action)| {
+                desktop
+                    .prepare(action, keyboard.as_ref())
+                    .with_context(|| format!("invalid input {}", index + 1))
+            })
+            .collect::<Result<Vec<_>>>()?;
         conn.xtest_get_version(2, 2)?
             .reply()
             .context("X11 XTEST is required for input")?;
-        desktop.apply(action)?;
+        for (index, input) in inputs.into_iter().enumerate() {
+            desktop
+                .apply(input)
+                .with_context(|| format!("input {} failed", index + 1))?;
+        }
     }
     // Checked input requests have been processed by X11 before starting the delay.
-    thread::sleep(Duration::from_secs(1));
-    desktop.screenshot(display)
+    if settle_ms > 0 {
+        thread::sleep(Duration::from_millis(u64::from(settle_ms)));
+    }
+    Desktop::screenshot(&conn, screen, display)
 }
 
 struct Desktop<'a> {
@@ -183,10 +290,10 @@ impl Desktop<'_> {
         self.event(event, code, Point { x: 0, y: 0 })
     }
 
-    fn apply(&self, action: Action) -> Result<()> {
+    fn prepare(&self, action: Action, keyboard: Option<&Keyboard>) -> Result<Input> {
         match action {
-            Action::Screenshot {} => Ok(()),
-            Action::Move { x, y } => self.move_to(self.point(x, y)?),
+            Action::Screenshot {} => unreachable!("capture is handled after input"),
+            Action::Move { x, y } => Ok(Input::Move(self.point(x, y)?)),
             Action::Click {
                 x,
                 y,
@@ -212,15 +319,7 @@ impl Desktop<'_> {
                     }
                     _ => bail!("click requires x and y with optional count, or points"),
                 };
-                for (index, target) in targets.into_iter().enumerate() {
-                    if index > 0 {
-                        thread::sleep(Duration::from_millis(70));
-                    }
-                    self.move_to(target)?;
-                    self.button(button as u8, true)?;
-                    self.button(button as u8, false)?;
-                }
-                Ok(())
+                Ok(Input::Click { targets, button })
             }
             Action::Scroll {
                 x,
@@ -230,17 +329,16 @@ impl Desktop<'_> {
             } => {
                 let ticks = ticks.unwrap_or(3);
                 ensure!((1..=30).contains(&ticks), "scroll ticks must be 1–30");
-                match (x, y) {
-                    (Some(x), Some(y)) => self.move_to(self.point(x, y)?)?,
-                    (None, None) => (),
+                let point = match (x, y) {
+                    (Some(x), Some(y)) => Some(self.point(x, y)?),
+                    (None, None) => None,
                     _ => bail!("scroll requires both x and y when specifying a position"),
-                }
-                let button = direction as u8;
-                for _ in 0..ticks {
-                    self.button(button, true)?;
-                    self.button(button, false)?;
-                }
-                Ok(())
+                };
+                Ok(Input::Scroll {
+                    point,
+                    direction,
+                    ticks,
+                })
             }
             Action::Drag {
                 path,
@@ -259,9 +357,95 @@ impl Desktop<'_> {
                 for point in &path {
                     self.point(point.x, point.y)?;
                 }
-                self.drag(&path, button as u8, duration)
+                Ok(Input::Drag {
+                    path,
+                    button,
+                    duration,
+                })
             }
-            Action::Type { text, keys } => self.type_input(text.as_deref(), keys),
+            Action::Type { text, keys } => {
+                let text = text.unwrap_or_default();
+                let keys = match keys {
+                    Some(Chords::Single(key)) => vec![key],
+                    Some(Chords::Multiple(keys)) if !keys.is_empty() => keys,
+                    Some(_) => bail!("keys must contain at least one chord"),
+                    None => vec![],
+                };
+                ensure!(
+                    !text.is_empty() || !keys.is_empty(),
+                    "type requires text or keys"
+                );
+                ensure!(
+                    text.chars().count() <= MAX_TEXT,
+                    "text must have at most {MAX_TEXT} characters"
+                );
+                ensure!(
+                    keys.len() <= MAX_CHORDS,
+                    "keys must have at most {MAX_CHORDS} chords"
+                );
+                let keyboard = keyboard.context("X11 keyboard mapping unavailable")?;
+                let text = text
+                    .chars()
+                    .map(|character| keyboard.character(character))
+                    .collect::<Result<Vec<_>>>()?;
+                let chords = keys
+                    .iter()
+                    .map(|key| keyboard.chord(key))
+                    .collect::<Result<Vec<_>>>()?;
+                let shift = keyboard.shift_code();
+                ensure!(
+                    shift.is_some()
+                        || !text.iter().any(|stroke| stroke.shifted && !stroke.alphabetic),
+                    "left Shift is not mapped on the X11 keyboard"
+                );
+                Ok(Input::Type {
+                    text,
+                    chords,
+                    shift,
+                })
+            }
+        }
+    }
+
+    fn apply(&self, input: Input) -> Result<()> {
+        match input {
+            Input::Move(point) => self.move_to(point),
+            Input::Click { targets, button } => {
+                for (index, target) in targets.into_iter().enumerate() {
+                    if index > 0 {
+                        thread::sleep(Duration::from_millis(70));
+                    }
+                    self.move_to(target)?;
+                    self.button(button as u8, true)?;
+                    self.button(button as u8, false)?;
+                }
+                Ok(())
+            }
+            Input::Scroll {
+                point,
+                direction,
+                ticks,
+            } => {
+                if let Some(point) = point {
+                    self.move_to(point)?;
+                }
+                let button = direction as u8;
+                for _ in 0..ticks {
+                    self.button(button, true)?;
+                    self.button(button, false)?;
+                }
+                Ok(())
+            }
+            Input::Drag {
+                path,
+                button,
+                duration,
+            } => self.drag(&path, button as u8, duration),
+            Input::Type {
+                text,
+                chords,
+                shift,
+            } => self.type_input(&text, &chords, shift),
         }
     }
 
@@ -307,60 +491,62 @@ impl Desktop<'_> {
         motion.and(self.button(button, false))
     }
 
-    fn type_input(&self, text: Option<&str>, keys: Option<Chords>) -> Result<()> {
-        let text = text.unwrap_or_default();
-        let keys = match keys {
-            Some(Chords::Single(key)) => vec![key],
-            Some(Chords::Multiple(keys)) if !keys.is_empty() => keys,
-            Some(_) => bail!("keys must contain at least one chord"),
-            None => vec![],
-        };
+    fn type_input(
+        &self,
+        text: &[TextStroke],
+        chords: &[Vec<u8>],
+        shift: Option<u8>,
+    ) -> Result<()> {
+        // A preceding action can toggle Caps Lock after the keymap is read.
+        let caps_lock = !text.is_empty()
+            && self
+                .conn
+                .query_pointer(self.screen.root)?
+                .reply()?
+                .mask
+                .contains(x::KeyButMask::LOCK);
+        let needs_shift = |stroke: &TextStroke| stroke.shifted ^ (caps_lock && stroke.alphabetic);
         ensure!(
-            !text.is_empty() || !keys.is_empty(),
-            "type requires text or keys"
+            shift.is_some() || !text.iter().any(needs_shift),
+            "left Shift is not mapped on the X11 keyboard"
         );
-        ensure!(
-            text.chars().count() <= MAX_TEXT,
-            "text must have at most {MAX_TEXT} characters"
-        );
-        ensure!(
-            keys.len() <= MAX_CHORDS,
-            "keys must have at most {MAX_CHORDS} chords"
-        );
-
-        let map = Keyboard::read(self.conn, self.screen.root)?;
-        let strokes = text
-            .chars()
-            .map(|character| map.character(character))
-            .chain(keys.iter().map(|chord| map.chord(chord)))
-            .collect::<Result<Vec<_>>>()?;
-        for stroke in strokes {
-            let mut pressed = Vec::with_capacity(stroke.len());
-            let press = stroke.into_iter().try_for_each(|code| {
-                self.key(code, true)?;
-                pressed.push(code);
-                Ok(())
-            });
-            let release = pressed
-                .into_iter()
-                .rev()
-                .fold(Ok(()), |result, code| result.and(self.key(code, false)));
-            press.and(release)?;
+        for stroke in text {
+            if let Some(shift) = shift.filter(|_| needs_shift(stroke)) {
+                self.keystroke(&[shift, stroke.code])?;
+            } else {
+                self.keystroke(&[stroke.code])?;
+            }
+        }
+        for chord in chords {
+            self.keystroke(chord)?;
         }
         Ok(())
     }
 
-    fn screenshot(&self, display: &str) -> Result<Value> {
-        // Read geometry again so a resize during the post-action delay is reflected.
-        let root = self.screen.root;
-        let geometry = self.conn.get_geometry(root)?.reply()?;
+    fn keystroke(&self, codes: &[u8]) -> Result<()> {
+        let mut pressed = 0;
+        let press = codes.iter().try_for_each(|&code| {
+            self.key(code, true)?;
+            pressed += 1;
+            Ok(())
+        });
+        let release = codes[..pressed]
+            .iter()
+            .rev()
+            .fold(Ok(()), |result, &code| result.and(self.key(code, false)));
+        press.and(release)
+    }
+
+    fn screenshot(conn: &RustConnection, screen: &x::Screen, display: &str) -> Result<Value> {
+        // Read current geometry so a resize during input or settling is reflected.
+        let root = screen.root;
+        let geometry = conn.get_geometry(root)?.reply()?;
         let (width, height) = (usize::from(geometry.width), usize::from(geometry.height));
         ensure!(
             width * height <= MAX_PIXELS,
             "screenshot exceeds 32 megapixels"
         );
-        let capture = self
-            .conn
+        let capture = conn
             .get_image(
                 x::ImageFormat::Z_PIXMAP,
                 root,
@@ -372,18 +558,17 @@ impl Desktop<'_> {
             )?
             .reply()
             .context("capture X11 screen")?;
-        let setup = self.conn.setup();
+        let setup = conn.setup();
         let format = setup
             .pixmap_formats
             .iter()
             .find(|format| format.depth == capture.depth)
             .context("X11 image format unavailable")?;
-        let visual = self
-            .screen
+        let visual = screen
             .allowed_depths
             .iter()
             .flat_map(|depth| &depth.visuals)
-            .find(|visual| visual.visual_id == self.screen.root_visual)
+            .find(|visual| visual.visual_id == screen.root_visual)
             .context("X11 root visual unavailable")?;
         ensure!(
             visual.class == x::VisualClass::TRUE_COLOR,
@@ -455,11 +640,10 @@ struct Keyboard {
     first: u8,
     columns: usize,
     symbols: Vec<u32>,
-    caps_lock: bool,
 }
 
 impl Keyboard {
-    fn read(conn: &RustConnection, root: x::Window) -> Result<Self> {
+    fn read(conn: &RustConnection) -> Result<Self> {
         let setup = conn.setup();
         let first = setup.min_keycode;
         let mapping = conn
@@ -469,12 +653,10 @@ impl Keyboard {
             mapping.keysyms_per_keycode > 0,
             "empty X11 keyboard mapping"
         );
-        let state = conn.query_pointer(root)?.reply()?.mask;
         Ok(Self {
             first,
             columns: usize::from(mapping.keysyms_per_keycode),
             symbols: mapping.keysyms,
-            caps_lock: state.contains(x::KeyButMask::LOCK),
         })
     }
 
@@ -490,13 +672,12 @@ impl Keyboard {
         None
     }
 
-    fn shift_code(&self) -> Result<u8> {
+    fn shift_code(&self) -> Option<u8> {
         self.find(|symbol| symbol.raw() == key::Shift_L)
             .map(|(code, _)| code)
-            .context("left Shift is not mapped on the X11 keyboard")
     }
 
-    fn character(&self, character: char) -> Result<Vec<u8>> {
+    fn character(&self, character: char) -> Result<TextStroke> {
         let symbol = match character {
             '\r' | '\n' => key::Return,
             '\t' => key::Tab,
@@ -505,12 +686,11 @@ impl Keyboard {
         let (code, shifted) = self
             .find(|candidate| candidate.raw() == symbol)
             .context("text contains a character unavailable in the base or Shift X11 keymap")?;
-        let shifted = shifted ^ (self.caps_lock && character.is_alphabetic());
-        if shifted {
-            Ok(vec![self.shift_code()?, code])
-        } else {
-            Ok(vec![code])
-        }
+        Ok(TextStroke {
+            code,
+            shifted,
+            alphabetic: character.is_alphabetic(),
+        })
     }
 
     fn chord(&self, chord: &str) -> Result<Vec<u8>> {
@@ -557,7 +737,9 @@ impl Keyboard {
                 );
             }
             if shifted {
-                let shift = self.shift_code()?;
+                let shift = self
+                    .shift_code()
+                    .context("left Shift is not mapped on the X11 keyboard")?;
                 if !codes.contains(&shift) {
                     codes.push(shift);
                 }

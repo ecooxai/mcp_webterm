@@ -339,11 +339,13 @@ as a user authorized to connect to that X server, with the session's
 `XAUTHORITY` when needed. Input requires the XTEST extension.
 
 Every successful call returns one full-resolution `image/jpeg` MCP content
-block and structured `display`, `width`, `height`, and `bytes` fields. The
-server waits one second after the action finishes before capturing the image.
-Use each returned JPEG as the next view of the desktop. Call `screenshot` for
-the initial view or if the previous image is stale or missing. Coordinates are
-pixels from its top-left corner. Send one desktop call at a time.
+block and structured `display`, `width`, `height`, and `bytes` fields. Capture
+starts immediately for `screenshot` and 150 ms after the final input by default.
+Set `settle_ms` to an integer from 0 to 3000 to adjust that delay, for example
+when waiting for an animation. Use each returned JPEG as the next view of the
+desktop. Call `screenshot` for the initial view or if the previous image is
+stale or missing. Coordinates are pixels from its top-left corner. Send one
+desktop call at a time.
 
 | Action | Arguments |
 | --- | --- |
@@ -356,10 +358,21 @@ pixels from its top-left corner. Send one desktop call at a time.
 
 Use `points` for known click targets when you can predict where each click goes
 without looking between clicks. One call clicks all targets in order and returns
-the JPEG one second after the last click.
+the JPEG after the last click.
 
 ```json
 {"action":"click","points":[{"x":260,"y":279},{"x":420,"y":570}]}
+```
+
+Use `actions` for a sequence of 1 to 8 inputs with known targets. Each item
+takes the same action fields as a single input. Set `display`, `settle_ms`,
+`task` and `summary` at the top level. A batch runs in order and returns one
+JPEG after the final input. Use separate calls when the next input depends on
+an intermediate image. If an input fails during execution, the batch stops and
+any earlier inputs have already reached the desktop.
+
+```json
+{"actions":[{"action":"click","x":260,"y":279},{"action":"type","text":"hello"}],"settle_ms":50}
 ```
 
 For a curved drag, include at least one intermediate waypoint.

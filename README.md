@@ -19,7 +19,8 @@ Read returns up to the latest 1,000 words, capped at 8 KiB. Pass a `filter` such
 Type accepts literal text and key chords. The server also advertises
 `get_image`, `get_textfiles`, and `get_audios` for workspace files. On Linux,
 [`computer_use`](docs/http-api.md#linux-desktop-input-with-computer_use) controls a
-local X11 desktop and returns a JPEG after each action.
+local X11 desktop and returns one JPEG per action, ordered input batch, or
+screenshot request.
 See the [tool and CLI guide](docs/webterm-command.md) for examples and limits.
 Refresh client discovery after upgrading.
 
@@ -538,14 +539,24 @@ ago it started. Action-based WebTerm calls show their action beside the tool
 name. Input/output panels load on demand. Polling occurs every five seconds
 and can be paused. Sign out is available inside this dialog.
 
+Open **Computer Use** in the log to select a task and replay screenshots at
+their recorded times. Each screenshot shows the elapsed time from the task's
+first tool call and the gap between computer calls. Screenshots are loaded on
+demand. Older calls whose screenshots were redacted and screenshots removed by
+retention are marked unavailable.
+
 Call history is stored beside the workspace database as `*.mcp-log.db`, mode
 0600, using SQLite WAL. It retains 2,000 completed invocation records, records
 running/error/success/interrupted states, and bounds large payloads. Known
-configured credentials and sensitive structured keys are redacted, as are native
-image and audio payloads. As with any private command history, avoid putting credentials
-in command text. Unfinished calls are marked interrupted after an HTTP-service
-restart. Preview and log APIs require the existing browser session or bearer
-credential; paths must remain inside a registered workspace and configured root.
+configured credentials, sensitive structured keys, typed desktop text, and
+native image and audio payloads are redacted in call details. Replay keeps
+`computer_use` screenshots as separate binary records in the same database.
+Identical screenshots share a binary record. The latest 512 MiB of screenshot
+data is retained within the call history window. Unfinished calls are marked
+interrupted after an HTTP-service restart. Preview and log APIs, including
+replay images, require the existing browser session or bearer credential.
+Replay responses use `Cache-Control: no-store`. File preview paths must remain
+inside a registered workspace and configured root.
 
 New read-only HTTP routes:
 
@@ -558,6 +569,9 @@ New read-only HTTP routes:
 - `GET /api/v1/git/diff?workspace_id=<id>&path=<repo-relative-path>` — diff of one file against `HEAD` (untracked files as additions), capped at 1 MiB. Git runs without optional locks, fsmonitor, external diff or textconv drivers.
 - `GET /api/v1/tool-logs?q=&workspace=&task=&status=&sort=date&offset=0`
 - `GET /api/v1/tool-logs/<id>`
+- `GET /api/v1/computer-replay/tasks`
+- `GET /api/v1/computer-replay/tasks/<task-id>`
+- `GET /api/v1/computer-replay/frames/<call-id>/<frame-index>`
 
 The live explorer regression suite starts its own HTTP server and native runtime
 with temporary workspaces, synthetic media, and test-only credentials:

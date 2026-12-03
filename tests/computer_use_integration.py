@@ -38,11 +38,14 @@ def verify(args, events, ready):
             "display": args.display, "action": action, **kwargs,
         }})
 
-    def shot(action, **kwargs):
-        start = time.monotonic()
-        result = call(action, **kwargs)
+    def shot(action=None, **kwargs):
+        if action is None:
+            result = rpc("tools/call", {"name": "computer_use", "arguments": {
+                "display": args.display, **kwargs,
+            }})
+        else:
+            result = call(action, **kwargs)
         assert not result["isError"], result["content"][0]
-        assert time.monotonic() - start >= 1
         block, = result["content"]
         assert (block["type"], block["mimeType"]) == ("image", "image/jpeg")
         jpeg = base64.b64decode(block["data"], validate=True)
@@ -62,7 +65,7 @@ def verify(args, events, ready):
 
     tool = next(tool for tool in rpc("tools/list")["tools"] if tool["name"] == "computer_use")
     assert tool["inputSchema"]["properties"]["display"]["default"] == ":0"
-    assert "Use the JPEG returned by each action" in tool["description"]
+    assert "actions" in tool["inputSchema"]["properties"]
     assert tool["inputSchema"]["properties"]["points"]["minItems"] == 2
     assert call("screenshot", display="remote:0")["isError"]
     assert call("screenshot", x=5)["isError"]
@@ -76,7 +79,9 @@ def verify(args, events, ready):
     assert call("type", keys=["Ctrl+A", "ThisKeyDoesNotExist"])["isError"]
     assert not events
 
+    start = time.monotonic()
     before = shot("screenshot")
+    assert time.monotonic() - start < 1, "screenshot retained the old one-second delay"
     shot("move", x=80, y=100)
     assert ("move", 80, 100, 0) in events, events
 
@@ -92,6 +97,23 @@ def verify(args, events, ready):
         ("press", 1, 115, 150), ("release", 1, 115, 150),
         ("press", 1, 250, 160), ("release", 1, 250, 160),
     ], events[start:]
+
+    start = len(events)
+    shot(actions=[{"action": "click", "x": 115, "y": 150},
+                  {"action": "type", "text": "hello"}], settle_ms=50)
+    batch = events[start:]
+    assert ("press", 1, 115, 150) in batch, batch
+    assert "".join(row[2] for row in batch if row[0] == "key" and row[2].isprintable()) == "hello", batch
+    assert batch.index(("press", 1, 115, 150)) < next(i for i, row in enumerate(batch) if row[0] == "key"), batch
+    assert call("click", x=30, y=30, actions=[{"action": "click", "x": 50, "y": 50}])["isError"]
+    assert rpc("tools/call", {"name": "computer_use", "arguments": {"display": args.display, "actions": []}})["isError"]
+    start = len(events)
+    assert rpc("tools/call", {"name": "computer_use", "arguments": {"display": args.display, "actions": [
+        {"action": "click", "x": 115, "y": 150}, {"action": "click", "x": -1, "y": 50}]}})["isError"]
+    assert not events[start:], events[start:]
+    assert rpc("tools/call", {"name": "computer_use", "arguments": {"display": args.display, "actions": [
+        {"action": "click", "x": 115, "y": 150}, {"action": "type", "keys": ["ThisKeyDoesNotExist"]}]}})["isError"]
+    assert not events[start:], events[start:]
 
     for direction, button in [("up", 4), ("down", 5), ("left", 6), ("right", 7)]:
         start = len(events)
@@ -126,7 +148,48 @@ def verify(args, events, ready):
         busy = call("screenshot")
         assert busy["isError"] and "active" in busy["content"][0]["text"], busy
         pending.result()
-    print(f"Verified authenticated X11 input and JPEG captures on {args.display}")
+    # A tracked screenshot must be retrievable as the exact original JPEG and
+    # neither the replay index nor frame bytes are public.
+    task = f"Computer replay integration {time.time_ns()}"
+    tracked = call("screenshot", task=task, summary="90/100 Testing replay")
+    assert not tracked["isError"], tracked
+    original = base64.b64decode(tracked["content"][0]["data"], validate=True)
+    replay_path = "/api/v1/computer-replay/tasks"
+    try:
+        urlopen(args.url.rstrip("/") + replay_path, timeout=15)
+    except HTTPError as error:
+        assert error.code == 401
+    else:
+        raise AssertionError("unauthenticated replay index succeeded")
+    login = Request(args.url.rstrip("/") + "/api/v1/login",
+                    data=json.dumps({"password": os.environ["WEBTERM_PASSWORD"]}).encode(),
+                    headers={"Content-Type": "application/json", "Origin": args.url.rstrip("/")})
+    with urlopen(login, timeout=15) as response:
+        session = json.load(response)["session_token"]
+
+    def replay_get(path):
+        request = Request(args.url.rstrip("/") + path, headers={"x-webterm-session": session})
+        return urlopen(request, timeout=15)
+
+    with replay_get(replay_path) as response:
+        tasks = json.load(response)["tasks"]
+    item = next(item for item in tasks if item["name"] == task)
+    assert item["frame_count"] >= 1, item
+    with replay_get(replay_path + "/" + str(item["id"])) as response:
+        detail = json.load(response)
+    assert detail["task"]["name"] == task, detail
+    frame = next(frame for entry in detail["entries"] for frame in entry["frames"])
+    try:
+        urlopen(args.url.rstrip("/") + frame["url"], timeout=15)
+    except HTTPError as error:
+        assert error.code == 401
+    else:
+        raise AssertionError("unauthenticated replay frame succeeded")
+    with replay_get(frame["url"]) as response:
+        assert response.headers.get_content_type() == "image/jpeg"
+        assert "no-store" in response.headers.get("Cache-Control", "")
+        assert response.read() == original
+    print(f"Verified authenticated X11 input, JPEG captures and replay on {args.display}")
 
 
 def main():
@@ -148,7 +211,7 @@ def main():
     def press(event):
         window.events.append(("press", event.num, event.x_root, event.y_root))
         if event.num == 1:
-            window.after(650, lambda: window.configure(background="#28c237"))
+            window.after(30, lambda: window.configure(background="#28c237"))
 
     window.bind("<ButtonPress>", press)
 

@@ -1,10 +1,13 @@
-//! Private, bounded, durable MCP invocation history. Never stores authentication headers or image payloads.
+//! Private, bounded, durable MCP invocation history and computer replay frames.
 use crate::config::Config;
 use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[path = "audit_replay.rs"]
+mod replay;
+pub use replay::{replay_frame, replay_task, replay_tasks};
 const KEEP: i64 = 2000;
 const KEEP_TASKS: i64 = 5000;
 /// A task with no calls for this long starts a new numbered segment (NAME-2, ...).
@@ -24,28 +27,40 @@ fn db(config: &Config) -> Result<Connection> {
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     db.busy_timeout(Duration::from_secs(3))?;
+    db.pragma_update(None, "foreign_keys", true)?;
     db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS calls(id INTEGER PRIMARY KEY AUTOINCREMENT,started_ms INTEGER NOT NULL,finished_ms INTEGER,status TEXT NOT NULL,tool TEXT NOT NULL,task TEXT NOT NULL,summary TEXT NOT NULL,workspace TEXT NOT NULL,duration_ms INTEGER,input_size INTEGER NOT NULL,output_size INTEGER NOT NULL DEFAULT 0,arguments TEXT NOT NULL,output TEXT); CREATE INDEX IF NOT EXISTS calls_workspace ON calls(workspace,id); CREATE INDEX IF NOT EXISTS calls_status ON calls(status,id);")?;
-    let has_task_id: i64 = db.query_row(
-        "SELECT count(*) FROM pragma_table_info('calls') WHERE name='task_id'",
-        [],
-        |r| r.get(0),
-    )?;
-    if has_task_id == 0 {
-        if let Err(error) = db.execute_batch("ALTER TABLE calls ADD COLUMN task_id INTEGER") {
-            if !error.to_string().contains("duplicate column") {
-                return Err(error.into());
-            }
+    for (name, migration) in [
+        ("task_id", "ALTER TABLE calls ADD COLUMN task_id INTEGER"),
+        (
+            "computer_action",
+            "ALTER TABLE calls ADD COLUMN computer_action TEXT",
+        ),
+    ] {
+        let column_exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('calls') WHERE name=?1)",
+            [name],
+            |r| r.get(0),
+        )?;
+        if !column_exists
+            && let Err(error) = db.execute_batch(migration)
+            && !error.to_string().contains("duplicate column")
+        {
+            return Err(error.into());
         }
     }
     db.execute_batch("CREATE TABLE IF NOT EXISTS tasks(id INTEGER PRIMARY KEY AUTOINCREMENT,base TEXT NOT NULL,name TEXT NOT NULL,seq INTEGER NOT NULL,first_ms INTEGER NOT NULL,last_ms INTEGER NOT NULL,calls INTEGER NOT NULL DEFAULT 0); CREATE INDEX IF NOT EXISTS tasks_base ON tasks(base,id); CREATE INDEX IF NOT EXISTS tasks_last ON tasks(last_ms); CREATE INDEX IF NOT EXISTS calls_task ON calls(task_id,status);")?;
+    replay::create_schema(&db)?;
     Ok(db)
 }
 pub fn initialize(config: &Config) {
-    if let Ok(db) = db(config) {
+    if let Ok(mut db) = db(config) {
         let _ = db.execute(
             "UPDATE calls SET status='interrupted',finished_ms=?1 WHERE status='running'",
             [now()],
         );
+        if let Err(error) = replay::migrate_legacy(&mut db, config) {
+            tracing::warn!(%error, "failed to migrate computer replay frames");
+        }
     }
 }
 fn cut(s: &str, n: usize) -> String {
@@ -123,6 +138,21 @@ fn encoded(config: &Config, v: &Value) -> String {
         s
     }
 }
+fn redact_computer_text(value: &mut Value) {
+    match value {
+        Value::Object(arguments) => {
+            for (key, value) in arguments {
+                if key == "text" {
+                    *value = json!("[redacted]");
+                } else {
+                    redact_computer_text(value);
+                }
+            }
+        }
+        Value::Array(items) => items.iter_mut().for_each(redact_computer_text),
+        _ => {}
+    }
+}
 /// Join the latest same-name task unless it has been idle for TASK_IDLE_MS
 /// with no running call; otherwise start NAME-n timed from this call.
 fn touch_task(db: &Connection, base: &str, at: i64) -> rusqlite::Result<(i64, String)> {
@@ -174,13 +204,18 @@ fn begin_at(
     let args = p.get("arguments").cloned().unwrap_or(json!({}));
     let input_size = args.to_string().len() as i64;
     let mut original_args = args.clone();
-    if p.get("name").and_then(Value::as_str) == Some("computer_use")
-        && let Some(text) = original_args
-            .as_object_mut()
-            .and_then(|args| args.get_mut("text"))
-    {
-        *text = json!("[redacted]");
-    }
+    let computer_action = if p.get("name").and_then(Value::as_str) == Some("computer_use") {
+        redact_computer_text(&mut original_args);
+        match args.get("action").and_then(Value::as_str) {
+            Some(action @ ("screenshot" | "move" | "click" | "scroll" | "drag" | "type")) => {
+                Some(action.to_owned())
+            }
+            None if args.get("actions").is_some_and(Value::is_array) => Some("batch".to_owned()),
+            _ => None,
+        }
+    } else {
+        None
+    };
     // Derive attribution separately; never inject inferred fields into logged inputs.
     // Derive attribution from the same validated grammar without executing payloads.
     let mut args = args;
@@ -239,7 +274,7 @@ fn begin_at(
         let (id, name) = touch_task(&tx, &task, started)?;
         (Some(id), name)
     };
-    tx.execute("INSERT INTO calls(started_ms,status,tool,task,summary,workspace,input_size,arguments,task_id) VALUES(?1,'running',?2,?3,?4,?5,?6,?7,?8)",params![started,tool,task,get("summary"),get("workspace_id"),input_size,encoded(config,&original_args),task_id])?;
+    tx.execute("INSERT INTO calls(started_ms,status,tool,task,summary,workspace,input_size,arguments,task_id,computer_action) VALUES(?1,'running',?2,?3,?4,?5,?6,?7,?8,?9)",params![started,tool,task,get("summary"),get("workspace_id"),input_size,encoded(config,&original_args),task_id,computer_action])?;
     let id = tx.last_insert_rowid();
     tx.commit()?;
     Ok(id)
@@ -255,17 +290,32 @@ fn finish_at(
     duration: u128,
     finished: i64,
 ) -> Result<()> {
-    let d = db(config)?;
-    d.execute("UPDATE calls SET finished_ms=?1,status=?2,duration_ms=?3,output_size=?4,output=?5 WHERE id=?6",params![finished,if error{"error"}else{"success"},duration as i64,output.to_string().len() as i64,encoded(config,output),id])?;
-    d.execute(
+    let mut d = db(config)?;
+    let output_size = output.to_string().len() as i64;
+    let encoded_output = encoded(config, output);
+    let tx = d.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute("UPDATE calls SET finished_ms=?1,status=?2,duration_ms=?3,output_size=?4,output=?5 WHERE id=?6",params![finished,if error{"error"}else{"success"},duration as i64,output_size,encoded_output,id])?;
+    tx.execute(
         "UPDATE tasks SET last_ms=max(last_ms,?1) WHERE id=(SELECT task_id FROM calls WHERE id=?2)",
         params![finished, id],
     )?;
-    d.execute("DELETE FROM calls WHERE id <= (SELECT COALESCE(MAX(id),0)-?1 FROM calls) AND status!='running'",[KEEP])?;
-    d.execute(
+    let is_computer_call = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM calls WHERE id=?1 AND tool='computer_use')",
+        [id],
+        |r| r.get(0),
+    )?;
+    if is_computer_call {
+        replay::store_frames(&tx, id, output)?;
+    }
+    let deleted = tx.execute("DELETE FROM calls WHERE id <= (SELECT COALESCE(MAX(id),0)-?1 FROM calls) AND status!='running'",[KEEP])?;
+    tx.execute(
         "DELETE FROM tasks WHERE id <= (SELECT COALESCE(MAX(id),0)-?1 FROM tasks)",
         [KEEP_TASKS],
     )?;
+    if is_computer_call || deleted > 0 {
+        replay::prune_frames(&tx, is_computer_call)?;
+    }
+    tx.commit()?;
     Ok(())
 }
 fn task_json(
@@ -491,5 +541,68 @@ mod tests {
         assert_eq!(entry(ids[4])["action"], "bash");
         assert!(entry(ids[5])["subject"].is_null());
         assert_eq!(entry(ids[5])["action"], "type");
+    }
+
+    #[test]
+    fn computer_replay_preserves_task_timing_and_legacy_frame_availability() {
+        let t = tempfile::tempdir().unwrap();
+        let c = Config {
+            database_path: t.path().join("db"),
+            runtime_socket: t.path().join("runtime.sock"),
+            tmux_socket: t.path().join("tmux.sock"),
+            ..Config::default()
+        };
+        let shell = json!({"name":"webterm","arguments":{"task":"Desktop","action":"bash"}});
+        let first = begin_at(&c, shell.as_object(), 100).unwrap();
+        finish_at(&c, first, &json!({}), false, 10, 110).unwrap();
+
+        let batch = json!({"name":"computer_use","arguments":{"task":"Desktop",
+            "actions":[{"action":"type","text":"private desktop input"}],
+            "extra":vec!["x".repeat(8_000); 4]
+        }});
+        let current = begin_at(&c, batch.as_object(), 300).unwrap();
+        let image = json!({"type":"image","mimeType":"image/jpeg","data":"/9j/2Q=="});
+        let output = json!({"content":[image],"structuredContent":{"width":10,"height":20}});
+        finish_at(&c, current, &output, false, 100, 400).unwrap();
+
+        let screenshot = json!({"name":"computer_use","arguments":{"task":"Desktop","action":"screenshot"}});
+        let legacy = begin_at(&c, screenshot.as_object(), 600).unwrap();
+        let legacy_output = json!({"content":[image, {"type":"image","mimeType":"image/jpeg","data":"[redacted]"}]});
+        db(&c).unwrap().execute(
+            "UPDATE calls SET finished_ms=620,status='success',output=?1 WHERE id=?2",
+            params![legacy_output.to_string(), legacy],
+        ).unwrap();
+        let error = begin_at(&c, screenshot.as_object(), 800).unwrap();
+        finish_at(&c, error, &json!({"error":"no display"}), true, 20, 820).unwrap();
+        initialize(&c);
+
+        let list = serde_json::to_value(replay_tasks(&c).unwrap()).unwrap();
+        let task = &list["tasks"][0];
+        assert_eq!(task["started_ms"], 100);
+        assert_eq!(task["call_count"], 3);
+        assert_eq!(task["frame_count"], 2);
+        assert_eq!(task["unavailable_frame_count"], 1);
+
+        let id = task["id"].as_str().unwrap();
+        let timeline = serde_json::to_value(replay_task(&c, id).unwrap().unwrap()).unwrap();
+        let entries = timeline["entries"].as_array().unwrap();
+        assert_eq!(entries[0]["action"], "batch");
+        assert_eq!(entries[0]["frames"][0]["width"], 10);
+        assert_eq!(entries[1]["unavailable_frame_count"], 1);
+        assert_eq!(entries[2]["status"], "error");
+        assert_eq!(entries[2]["frames"], json!([]));
+        assert_eq!(replay_frame(&c, current, 0).unwrap().unwrap().1, [255, 216, 255, 217]);
+        assert!(replay_frame(&c, legacy, 1).unwrap().is_none());
+        let detail_value = detail(&c, current).unwrap();
+        assert_eq!(detail_value["arguments"]["truncated"], true);
+        assert!(!detail_value.to_string().contains("private desktop input"));
+        assert!(!detail(&c, legacy).unwrap().to_string().contains("/9j/2Q=="));
+
+        let db = db(&c).unwrap();
+        assert_eq!(db.query_row("SELECT count(*) FROM computer_frame_images", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+        db.execute("DELETE FROM calls WHERE id IN (?1,?2)", params![current, legacy]).unwrap();
+        replay::prune_frames(&db, false).unwrap();
+        assert!(replay_frame(&c, current, 0).unwrap().is_none());
+        assert_eq!(db.query_row("SELECT count(*) FROM computer_frame_images", [], |r| r.get::<_, i64>(0)).unwrap(), 0);
     }
 }

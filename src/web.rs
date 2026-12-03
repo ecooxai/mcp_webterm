@@ -127,6 +127,15 @@ fn router_with_auth(config: Config, password_hash: Option<String>, ttl: Duration
         .route("/api/v1/files/raw/{workspace}/{*path}", get(explorer_raw))
         .route("/api/v1/tool-logs", get(browser_tool_logs))
         .route("/api/v1/tool-logs/{id}", get(browser_tool_log_detail))
+        .route("/api/v1/computer-replay/tasks", get(browser_replay_tasks))
+        .route(
+            "/api/v1/computer-replay/tasks/{id}",
+            get(browser_replay_task),
+        )
+        .route(
+            "/api/v1/computer-replay/frames/{id}/{index}",
+            get(browser_replay_frame),
+        )
         .route("/assets/app.js", get(app_js))
         .route("/assets/login.js", get(login_js))
         .route("/assets/auth.js", get(auth_js))
@@ -2170,6 +2179,7 @@ mod tests {
 include!("web_extensions.rs");
 
 include!("web_explorer.rs");
+include!("web_replay.rs");
 
 #[cfg(test)]
 mod lightweight_login_tests {

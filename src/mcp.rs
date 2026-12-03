@@ -841,7 +841,8 @@ fn tool_definitions() -> Vec<Value> {
 #[cfg(target_os = "linux")]
 fn computer_use_definition() -> Value {
     use crate::computer_use::{
-        DISPLAY_PATTERN, MAX_CHORDS, MAX_CLICK_POINTS, MAX_POINTS, MAX_TEXT,
+        DEFAULT_SETTLE_MS, DISPLAY_PATTERN, MAX_ACTIONS, MAX_CHORDS, MAX_CLICK_POINTS, MAX_POINTS,
+        MAX_SETTLE_MS, MAX_TEXT,
     };
     let coordinate = json!({"type":"integer","minimum":0,"maximum":32767});
     let point = object_schema(
@@ -850,33 +851,50 @@ fn computer_use_definition() -> Value {
     );
     let button = json!({"type":"string","enum":["left","middle","right"],"default":"left"});
     let chord = json!({"type":"string","minLength":1,"maxLength":64});
+    let mut properties = json!({
+        "action":{"type":"string","enum":["move","click","scroll","drag","type"]},
+        "x":coordinate.clone(),
+        "y":coordinate.clone(),
+        "button":button,
+        "count":{"type":"integer","minimum":1,"maximum":3,"default":1,"description":"Click count."},
+        "direction":{"type":"string","enum":["up","down","left","right"],"description":"Scroll direction. With no x and y, scroll at the current pointer."},
+        "ticks":{"type":"integer","minimum":1,"maximum":30,"default":3,"description":"Scroll wheel ticks."},
+        "points":{"type":"array","minItems":2,"maxItems":MAX_CLICK_POINTS,"items":point.clone(),
+            "description":"For click. Click these known targets in order. Omit x, y and count. Use separate calls if a later target depends on an intermediate image."},
+        "path":{"type":"array","minItems":2,"maxItems":MAX_POINTS,"items":point,
+            "description":"Drag waypoints in order. Three or more points can form a smooth curve."},
+        "duration_ms":{"type":"integer","minimum":50,"maximum":3000,"default":500,"description":"Drag duration."},
+        "text":{"type":"string","maxLength":MAX_TEXT,"description":"For type. Literal text entered before keys, using the display's base and Shift keymap."},
+        "keys":{"anyOf":[chord.clone(),{"type":"array","minItems":1,"maxItems":MAX_CHORDS,"items":chord}],
+            "description":"For type. A key chord or ordered list, e.g. Ctrl+L, Ctrl+Shift+Tab, Meta+D, Return, or Escape. Meta maps to Super."}
+    });
+    let batch_item = object_schema(properties.clone(), &["action"]);
+    properties["action"]["enum"] =
+        json!(["screenshot", "move", "click", "scroll", "drag", "type"]);
+    properties["actions"] = json!({
+        "type":"array","minItems":1,"maxItems":MAX_ACTIONS,"items":batch_item,
+        "description":"Run known inputs in order and return a single JPEG. Omit the top-level action and its fields. Use separate calls for inputs that depend on an intermediate image."
+    });
+    properties["display"] = json!({
+        "type":"string","pattern":DISPLAY_PATTERN,"default":":0",
+        "description":"Local X11 display, e.g. :1 or :1.0."
+    });
+    properties["settle_ms"] = json!({
+        "type":"integer","minimum":0,"maximum":MAX_SETTLE_MS,
+        "description":format!("Delay before capture. Defaults to {DEFAULT_SETTLE_MS} ms after the last input and 0 ms for screenshot-only calls.")
+    });
+    properties["task"] = json!({"type":"string","minLength":1,"maxLength":80});
+    properties["summary"] = json!({"type":"string","minLength":7,"maxLength":2048});
+    let mut schema = object_schema(properties, &[]);
+    schema["oneOf"] = json!([
+        {"required":["action"],"not":{"required":["actions"]}},
+        {"required":["actions"],"propertyNames":{"enum":["actions","display","settle_ms","task","summary"]}}
+    ]);
     tool_definition(
         "computer_use",
         "Computer use",
-        "Control a local Linux X11 desktop. Each successful action returns a full-screen native JPEG captured one second after input finishes. Use the JPEG returned by each action as the next view of the desktop. Call screenshot only for the initial view or when the previous image is stale or missing. For known click targets that need no intermediate visual check, pass points in one click action and use its final JPEG. Coordinates are pixels from the screenshot's top left.",
-        object_schema(
-            json!({
-                "action":{"type":"string","enum":["screenshot","move","click","scroll","drag","type"]},
-                "display":{"type":"string","pattern":DISPLAY_PATTERN,"default":":0","description":"Local X11 display, e.g. :1 or :1.0."},
-                "x":coordinate.clone(),
-                "y":coordinate.clone(),
-                "button":button,
-                "count":{"type":"integer","minimum":1,"maximum":3,"default":1,"description":"Click count."},
-                "direction":{"type":"string","enum":["up","down","left","right"],"description":"Scroll direction. With no x and y, scroll at the current pointer."},
-                "ticks":{"type":"integer","minimum":1,"maximum":30,"default":3,"description":"Scroll wheel ticks."},
-                "points":{"type":"array","minItems":2,"maxItems":MAX_CLICK_POINTS,"items":point.clone(),
-                    "description":"For click. Click these known targets in order, then return one JPEG. Omit x, y and count. Use separate calls if a later target depends on an intermediate image."},
-                "path":{"type":"array","minItems":2,"maxItems":MAX_POINTS,"items":point,
-                    "description":"Drag waypoints in order. Three or more points can form a smooth curve."},
-                "duration_ms":{"type":"integer","minimum":50,"maximum":3000,"default":500,"description":"Drag duration."},
-                "text":{"type":"string","maxLength":MAX_TEXT,"description":"For type. Literal text entered before keys, using the display's base and Shift keymap."},
-                "keys":{"anyOf":[chord.clone(),{"type":"array","minItems":1,"maxItems":MAX_CHORDS,"items":chord}],
-                    "description":"For type. A key chord or ordered list, e.g. Ctrl+L, Ctrl+Shift+Tab, Meta+D, Return, or Escape. Meta maps to Super."},
-                "task":{"type":"string","minLength":1,"maxLength":80},
-                "summary":{"type":"string","minLength":7,"maxLength":2048}
-            }),
-            &["action"],
-        ),
+        "Control a local Linux X11 desktop with one action or an ordered batch of inputs. Each successful call returns one full-screen native JPEG. Use it as the next view of the desktop. Call screenshot for the initial view or when the previous image is stale or missing. Coordinates are pixels from the screenshot's top left.",
+        schema,
         object_schema(
             json!({"display":{"type":"string"},"width":{"type":"integer"},"height":{"type":"integer"},"bytes":{"type":"integer"}}),
             &["display", "width", "height", "bytes"],

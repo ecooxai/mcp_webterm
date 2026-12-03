@@ -35,9 +35,9 @@ pub const MAX_ROWS: u16 = 256;
 const SCROLLBACK_ROWS: usize = 3_000;
 const MAX_SESSION_ID: usize = 128;
 const MAX_INPUT: usize = 64 * 1024;
-const MAX_CAPTURE_LINES: u16 = 2_000;
+pub(crate) const MAX_CAPTURE_LINES: u16 = SCROLLBACK_ROWS as u16 + MAX_ROWS;
 const MAX_FRAME: usize = 4 * 1024 * 1024;
-const MAX_SNAPSHOT: usize = 1024 * 1024;
+pub(crate) const MAX_SNAPSHOT: usize = 1024 * 1024;
 const MODEL_REBASE_BYTES: usize = 8 * 1024 * 1024;
 const PTY_READ_SIZE: usize = 8 * 1024;
 const MAX_SUBSCRIBERS_PER_SESSION: usize = 16;
@@ -1309,7 +1309,15 @@ impl Session {
             bail!("capture is limited to {MAX_CAPTURE_LINES} lines")
         }
         let mut model = lock(&self.model, "terminal model")?;
-        Ok(model.capture(lines))
+        let mut text = model.capture(lines);
+        if text.len() > MAX_SNAPSHOT {
+            let mut start = text.len() - MAX_SNAPSHOT;
+            while !text.is_char_boundary(start) {
+                start += 1;
+            }
+            text.drain(..start);
+        }
+        Ok(text)
     }
 
     fn subscribe(self: &Arc<Self>) -> Result<(SubscribeHello, u64, Receiver<RuntimeEvent>)> {

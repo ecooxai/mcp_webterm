@@ -14,7 +14,7 @@ import websocket
 def smoke(base, password, root, output):
     profile=Path(root)/'chrome-test'
     profile.mkdir()
-    chrome=shutil.which('chrome') or shutil.which('google-chrome')
+    chrome=shutil.which('chrome') or shutil.which('google-chrome') or shutil.which('chromium')
     if not chrome:raise RuntimeError('Chrome is required for browser smoke tests')
     log=(Path(output)/'browser.log').open('wb')
     proc=subprocess.Popen([chrome,'--headless=new','--no-sandbox','--disable-dev-shm-usage','--remote-debugging-address=127.0.0.1','--remote-debugging-port=0','--user-data-dir='+str(profile),'--no-first-run','--no-default-browser-check','about:blank'],stdout=log,stderr=log,start_new_session=True)

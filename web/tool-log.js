@@ -8,6 +8,7 @@
     filters,
     pager,
     timer = 0,
+    clockTimer = 0,
     loading = false,
     offset = 0,
     snapshot = null,
@@ -42,6 +43,19 @@
     return `${sec}s`;
   };
   const callCount = (n) => `${Number(n).toLocaleString()} ${n === 1 ? "call" : "calls"}`;
+  function updateAges() {
+    const now = Date.now();
+    for (const date of rows.querySelectorAll(".log-date")) {
+      const seconds = Math.max(0, Math.floor((now - Date.parse(date.dateTime)) / 1000));
+      let age = `${seconds}s`;
+      if (seconds >= 86400) age = `${Math.floor(seconds / 86400)}d`;
+      else if (seconds >= 3600) age = `${Math.floor(seconds / 3600)}h`;
+      else if (seconds >= 60) age = `${Math.floor(seconds / 60)}m`;
+      const label = `${age} ago`;
+      const relative = date.nextElementSibling;
+      if (relative.textContent !== label) relative.textContent = label;
+    }
+  }
   function init(context) {
     ctx = context;
     dialog = el("dialog", "tool-log-dialog");
@@ -100,9 +114,28 @@
     search.placeholder = "Search tools, tasks, summaries…";
     search.setAttribute("aria-label", "Search tool logs");
     const workspace = el("input", "");
+    workspace.type = "search";
     workspace.name = "workspace";
     workspace.placeholder = "Workspace path";
     workspace.setAttribute("aria-label", "Filter logs by workspace path");
+    const recentWorkspaces = el("datalist", "");
+    recentWorkspaces.id = "tool-log-recent-workspaces";
+    workspace.setAttribute("list", recentWorkspaces.id);
+    const refreshWorkspaceChoices = () => {
+      recentWorkspaces.replaceChildren(...ctx.recentWorkspacePaths().map((path) => {
+        const option = el("option", "");
+        option.value = path;
+        return option;
+      }));
+    };
+    workspace.addEventListener("focus", refreshWorkspaceChoices);
+    workspace.addEventListener("click", () => {
+      refreshWorkspaceChoices();
+      if (recentWorkspaces.children.length) {
+        try { workspace.showPicker?.(); } catch {}
+      }
+    });
+    workspace.addEventListener("change", reset);
     const task = el("input", "");
     task.name = "task";
     task.placeholder = "Task name";
@@ -142,6 +175,7 @@
       status,
       sort,
       btn("Apply", "secondary-button", reset),
+      recentWorkspaces,
     );
     for (const field of [status, sort]) field.addEventListener("change", reset);
     let debounce;
@@ -173,7 +207,7 @@
     const note = el(
       "span",
       "tool-log-retention",
-      "Keeps 2,000 calls. Large payloads are bounded; credentials and images are redacted.",
+      "Keeps 2,000 calls. Large payloads are bounded. Credentials and media data are redacted.",
     );
     pager.append(note);
     dialog.append(head, filters, info, taskBar, rows, pager);
@@ -194,6 +228,9 @@
     if (!dialog.open) dialog.showModal();
     reset();
     clearInterval(timer);
+    clearInterval(clockTimer);
+    updateAges();
+    clockTimer = setInterval(updateAges, 1000);
     timer = setInterval(() => {
       if (!paused && !document.hidden && offset === 0) {
         snapshot = null;
@@ -203,7 +240,8 @@
   }
   function close() {
     clearInterval(timer);
-    timer = 0;
+    clearInterval(clockTimer);
+    timer = clockTimer = 0;
     generation++;
     dialog?.close();
   }
@@ -271,10 +309,14 @@
         card.dataset.id = key;
         const summary = btn("", "tool-log-row", () => toggle(card, entry.id));
         summary.setAttribute("aria-expanded", "false");
+        const heading = el("span", "log-tool-heading");
+        heading.append(el("span", "log-tool"), el("span", "log-action"));
+        const time = el("span", "log-time");
+        time.append(el("time", "log-date"), el("span", "log-age"));
         summary.append(
-          el("span", "log-tool"),
+          heading,
           el("span", "log-status"),
-          el("time", "log-time"),
+          time,
           el("span", "log-duration"),
         );
         const context = el("div", "log-context");
@@ -291,12 +333,16 @@
         card.append(summary, context, details);
       }
       card.querySelector(".log-tool").textContent = entry.tool;
+      const action = card.querySelector(".log-action");
+      action.textContent = entry.tool === "webterm" ? entry.action || "" : "";
+      action.hidden = !action.textContent;
       const status = card.querySelector(".log-status");
       status.textContent = entry.status;
       status.dataset.status = entry.status;
-      card.querySelector(".log-time").textContent = new Date(
-        entry.started_ms,
-      ).toLocaleString();
+      const date = card.querySelector(".log-date");
+      const started = new Date(entry.started_ms);
+      date.dateTime = started.toISOString();
+      date.textContent = started.toLocaleString();
       card.querySelector(".log-duration").textContent =
         entry.duration_ms === null
           ? "In progress"
@@ -327,6 +373,7 @@
       rows.append(card);
     }
     for (const [key, node] of old) if (!keep.has(key)) node.remove();
+    updateAges();
     if (!entries.length)
       rows.append(
         el(

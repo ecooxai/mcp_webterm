@@ -1,9 +1,11 @@
 pub mod config;
 pub mod db;
 pub mod mcp;
+mod mcp_files;
 pub mod metrics;
 pub mod runtime;
 pub mod terminal;
+mod terminal_keys;
 pub mod tmux;
 pub mod tui;
 pub mod web;

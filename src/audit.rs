@@ -73,7 +73,11 @@ pub fn sanitize(config: &Config, v: &Value) -> Value {
                     ]
                     .iter()
                     .any(|s| lower.contains(s))
-                        || (k == "data" && m.get("type").and_then(Value::as_str) == Some("image"));
+                        || (k == "data"
+                            && matches!(
+                                m.get("type").and_then(Value::as_str),
+                                Some("image" | "audio")
+                            ));
                     (
                         k.clone(),
                         if hidden {
@@ -108,7 +112,13 @@ fn encoded(config: &Config, v: &Value) -> String {
     let clean = sanitize(config, v);
     let s = clean.to_string();
     if s.len() > 24000 {
-        json!({"preview":cut(&s,16000),"truncated":true}).to_string()
+        let mut preview = json!({"preview":cut(&s,16000),"truncated":true});
+        if let Some(action @ ("bash" | "python" | "read" | "type" | "destroy")) =
+            clean.get("action").and_then(Value::as_str)
+        {
+            preview["action"] = json!(action);
+        }
+        preview.to_string()
     } else {
         s
     }
@@ -170,15 +180,17 @@ fn begin_at(
         if let Some(workspace) = args.get("workspace").cloned() {
             args["workspace_id"] = workspace;
         }
-        if let Some(cmd) = args.get("cmd").and_then(Value::as_str).and_then(|s| {
-            if let Some(text) = args.get("text").and_then(Value::as_str) {
-                crate::webterm_cmd::with_text(s, text)
-                    .ok()
-                    .and_then(|value| crate::webterm_cmd::parse(&value).ok())
-            } else {
-                crate::webterm_cmd::parse_for_tracking(s).ok()
-            }
-        }) {
+        if args.get("action").is_none()
+            && let Some(cmd) = args.get("cmd").and_then(Value::as_str).and_then(|s| {
+                if let Some(text) = args.get("text").and_then(Value::as_str) {
+                    crate::webterm_cmd::with_text(s, text)
+                        .ok()
+                        .and_then(|value| crate::webterm_cmd::parse(&value).ok())
+                } else {
+                    crate::webterm_cmd::parse_for_tracking(s).ok()
+                }
+            })
+        {
             if args.get("workspace_id").is_none() {
                 if let Some(workspace) = cmd.args.get("workspace_id") {
                     args["workspace_id"] = workspace.clone();
@@ -299,9 +311,26 @@ pub fn page(config: &Config, q: &Query) -> Result<Value> {
         params![snapshot, text, workspace, task, status],
         |r| r.get(0),
     )?;
-    let mut stmt=d.prepare(&format!("SELECT c.id,c.started_ms,c.finished_ms,c.status,c.tool,c.task,c.summary,c.workspace,c.duration_ms,c.input_size,c.output_size,t.first_ms,t.last_ms,t.calls,EXISTS(SELECT 1 FROM calls r WHERE r.task_id=t.id AND r.status='running'),CASE WHEN c.tool IN ('webterm','get_image') AND json_valid(c.arguments) THEN (CASE WHEN json_type(c.arguments,CASE c.tool WHEN 'webterm' THEN '$.cmd' ELSE '$.path' END)='text' THEN json_extract(c.arguments,CASE c.tool WHEN 'webterm' THEN '$.cmd' ELSE '$.path' END) END) END FROM calls c LEFT JOIN tasks t ON t.id=c.task_id WHERE {filter} ORDER BY {sort} LIMIT 100 OFFSET ?6"))?;
+    let mut stmt = d.prepare(&format!(
+        "SELECT c.id,c.started_ms,c.finished_ms,c.status,c.tool,c.task,c.summary,c.workspace,
+                c.duration_ms,c.input_size,c.output_size,t.first_ms,t.last_ms,t.calls,
+                EXISTS(SELECT 1 FROM calls r WHERE r.task_id=t.id AND r.status='running'),
+                CASE WHEN c.tool IN ('webterm','get_image') AND json_valid(c.arguments) THEN
+                    CASE WHEN json_type(c.arguments,CASE c.tool WHEN 'webterm' THEN '$.cmd' ELSE '$.path' END)='text' THEN
+                        json_extract(c.arguments,CASE c.tool WHEN 'webterm' THEN '$.cmd' ELSE '$.path' END)
+                    END
+                END,
+                CASE WHEN c.tool='webterm' AND json_valid(c.arguments) THEN
+                    CASE json_extract(c.arguments,'$.action')
+                        WHEN 'bash' THEN 'bash' WHEN 'python' THEN 'python' WHEN 'read' THEN 'read'
+                        WHEN 'type' THEN 'type' WHEN 'destroy' THEN 'destroy'
+                    END
+                END
+         FROM calls c LEFT JOIN tasks t ON t.id=c.task_id
+         WHERE {filter} ORDER BY {sort} LIMIT 100 OFFSET ?6"
+    ))?;
     let rows=stmt.query_map(params![snapshot,text,workspace,task,status,q.offset.unwrap_or(0).min(100000) as i64],|r|{
-        let mut entry=json!({"id":r.get::<_,i64>(0)?,"started_ms":r.get::<_,i64>(1)?,"finished_ms":r.get::<_,Option<i64>>(2)?,"status":r.get::<_,String>(3)?,"tool":r.get::<_,String>(4)?,"task":r.get::<_,String>(5)?,"summary":r.get::<_,String>(6)?,"workspace":r.get::<_,String>(7)?,"duration_ms":r.get::<_,Option<i64>>(8)?,"input_size":r.get::<_,i64>(9)?,"output_size":r.get::<_,i64>(10)?,"subject":r.get::<_,Option<String>>(15)?.map(|s| s.chars().take(SUBJECT_CHARS).collect::<String>())});
+        let mut entry=json!({"id":r.get::<_,i64>(0)?,"started_ms":r.get::<_,i64>(1)?,"finished_ms":r.get::<_,Option<i64>>(2)?,"status":r.get::<_,String>(3)?,"tool":r.get::<_,String>(4)?,"task":r.get::<_,String>(5)?,"summary":r.get::<_,String>(6)?,"workspace":r.get::<_,String>(7)?,"duration_ms":r.get::<_,Option<i64>>(8)?,"input_size":r.get::<_,i64>(9)?,"output_size":r.get::<_,i64>(10)?,"subject":r.get::<_,Option<String>>(15)?.map(|s| s.chars().take(SUBJECT_CHARS).collect::<String>()),"action":r.get::<_,Option<String>>(16)?});
         if let (Value::Object(entry), Value::Object(stats)) = (&mut entry, task_json(r.get(11)?,r.get(12)?,r.get(13)?,r.get(14)?,at)) {
             entry.extend(stats);
         }
@@ -353,13 +382,14 @@ mod tests {
         finish(
             &c,
             id,
-            &json!({"content":[{"type":"image","data":"secretimage"}],"text":"test-secret-token"}),
+            &json!({"content":[{"type":"image","data":"secretimage"},{"type":"audio","data":"secretaudio"}],"text":"test-secret-token"}),
             false,
             8,
         )
         .unwrap();
         let v = detail(&c, id).unwrap().to_string();
         assert!(!v.contains("secretimage"));
+        assert!(!v.contains("secretaudio"));
         assert!(!v.contains("test-secret-token"));
         assert!(!v.contains("hidden"));
         assert_eq!(page(&c, &Query::default()).unwrap()["total"], 1);
@@ -416,7 +446,7 @@ mod tests {
         assert!(untracked["entries"][0]["task_calls"].is_null());
     }
     #[test]
-    fn page_shows_webterm_command_and_image_path() {
+    fn page_shows_webterm_action_command_and_image_path() {
         let t = tempfile::tempdir().unwrap();
         let c = Config {
             database_path: t.path().join("db"),
@@ -427,24 +457,31 @@ mod tests {
             json!({"name":"get_image","arguments":{"workspace_id":"/w","path":"shots/a.png"}}),
             json!({"name":"webterm","arguments":{"cmd":1}}),
             json!({"name":"bash","arguments":{"command":"echo hi","path":"x"}}),
+            json!({"name":"webterm","arguments":{"action":"bash","cmd":"echo hello"}}),
+            json!({"name":"webterm","arguments":{"action":"type","text":"🦀".repeat(8000)}}),
         ];
         let ids: Vec<i64> = calls
             .iter()
             .map(|p| begin(&c, p.as_object()).unwrap())
             .collect();
         let page_value = page(&c, &Query::default()).unwrap();
-        let subject = |id: i64| {
+        let entry = |id: i64| {
             page_value["entries"]
                 .as_array()
                 .unwrap()
                 .iter()
                 .find(|e| e["id"] == id)
-                .unwrap()["subject"]
-                .clone()
+                .unwrap()
         };
-        assert_eq!(subject(ids[0]), "webterm run --wait 5");
-        assert_eq!(subject(ids[1]), "shots/a.png");
-        assert!(subject(ids[2]).is_null());
-        assert!(subject(ids[3]).is_null());
+        assert_eq!(entry(ids[0])["subject"], "webterm run --wait 5");
+        assert_eq!(entry(ids[1])["subject"], "shots/a.png");
+        assert!(entry(ids[2])["subject"].is_null());
+        assert!(entry(ids[3])["subject"].is_null());
+        assert!(entry(ids[0])["action"].is_null());
+        assert!(entry(ids[1])["action"].is_null());
+        assert_eq!(entry(ids[4])["subject"], "echo hello");
+        assert_eq!(entry(ids[4])["action"], "bash");
+        assert!(entry(ids[5])["subject"].is_null());
+        assert_eq!(entry(ids[5])["action"], "type");
     }
 }

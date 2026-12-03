@@ -640,10 +640,23 @@
 .tool-log-row:hover {
   background: #1b3049;
 }
+.log-tool-heading {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
+}
 .log-tool {
   font:
     600 13px ui-monospace,
     monospace;
+}
+.log-action {
+  padding: 2px 5px;
+  border-radius: 4px;
+  background: #273c57;
+  color: #d4e8fc;
+  font: 11px ui-monospace, monospace;
 }
 .log-status {
   font-size: 10px;
@@ -666,9 +679,16 @@
   background: #1d4160;
 }
 .log-time {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   margin-left: auto;
   font-size: 11px;
   color: #8ea8c5;
+}
+.log-age {
+  color: #b7cce4;
+  white-space: nowrap;
 }
 .log-duration {
   font-size: 11px;

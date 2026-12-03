@@ -144,7 +144,7 @@ try:
     sorry = json.loads(body)
     check('verification path is passed to upstream instead of replaced', status == 200 and sorry['path'].startswith('/sorry/index?continue='))
     result = {'passed': len(RESULTS), 'failed': 0, 'checks': RESULTS}
-    Path('/build/webterm/proxy-browser-fix/integration.json').write_text(json.dumps(result, indent=2))
+    Path(os.environ.get('PROXY_TEST_REPORT', '/build/webterm/proxy-browser-fix/integration.json')).write_text(json.dumps(result, indent=2))
     print(json.dumps(result, indent=2))
 finally:
     target('https://www.google.com/')

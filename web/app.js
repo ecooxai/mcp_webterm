@@ -74,7 +74,7 @@
     window.WebTermLinks.init({elements,request:apiFetch});
     window.WebTermTools.init({elements,request:apiFetch,closeDrawer:closeMobileDrawer,restore:restoreTerminalView});
     elements.workspaceList.addEventListener("contextmenu", handleWorkspaceMenu);
-    window.WebTermLog.init({request:apiFetch,logout});
+    window.WebTermLog.init({request:apiFetch,logout,recentWorkspacePaths});
     for (const button of [elements.cpuMetric, elements.memoryMetric]) {
       button.addEventListener("click", () => { if (state.authenticated) window.WebTermMonitor.open({request:apiFetch, trigger:button}); });
     }
@@ -207,6 +207,13 @@
       if (Array.isArray(ids)) return ids.map(String).slice(0, RECENT_WORKSPACE_LIMIT);
     } catch {}
     return [];
+  }
+
+  function recentWorkspacePaths() {
+    const persisted = readRecentWorkspaces();
+    const recent = persisted.length ? persisted : state.recentWorkspaces;
+    const paths = new Map(state.workspaces.map(({id,path}) => [id,path]));
+    return recent.map((id) => paths.get(id)).filter(Boolean);
   }
 
   function rememberWorkspace(id) {
@@ -622,7 +629,7 @@
       recentIds.add(workspace.id);
     }
     const options = [
-      { id: "", name: "Select a workspace", path: "" },
+      { id: "", name: state.workspaces.length ? "Select a workspace" : "No workspaces", path: "" },
       ...Array.from(recentIds, (id) => byId.get(id)),
       ...state.workspaces.filter((workspace) => !recentIds.has(workspace.id)),
     ];
@@ -635,7 +642,7 @@
       });
     const opened = state.activeId || state.recentWorkspaces.includes(state.activeWorkspaceId);
     elements.workspaceSelect.value = opened ? state.activeWorkspaceId : "";
-    elements.workspaceSelect.hidden = state.workspaces.length === 0;
+    elements.workspaceSelect.disabled = state.workspaces.length === 0;
   }
 
   function tabWorkspace() {

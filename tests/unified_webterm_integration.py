@@ -118,8 +118,8 @@ try:
             time.sleep(.05)
     discovery=rpc('tools/list')
     tools=discovery['result']['tools']
-    check('exactly one terminal tool plus native image tool',[t['name'] for t in tools]==['webterm','get_image'])
-    check('single required cmd parameter',tools[0]['inputSchema']['required']==['cmd'] and set(tools[0]['inputSchema']['properties'])=={'cmd','text','workspace','task','summary'})
+    check('terminal and file tools',[t['name'] for t in tools]==['webterm','get_image','get_textfiles','get_audios'])
+    check('required action parameter',tools[0]['inputSchema']['required']==['action'] and tools[0]['inputSchema']['properties']['action']['enum']==['bash','python','read','type','destroy'])
     check('conservative destructive annotation',tools[0]['annotations']['destructiveHint'] is True and tools[0]['annotations']['readOnlyHint'] is False)
     init=rpc('initialize',{'protocolVersion':'2025-11-25','clientInfo':{'name':'test','version':'1'},'capabilities':{}})
     check('compact initialization instructions',len(init['result']['instructions'])<600)
@@ -385,13 +385,11 @@ try:
     check('Chrome zero uncaught JavaScript exceptions',not browser['javascript_exceptions'])
     # Existing proxy regression suite uses only local fixture origins.
     proxy_env=env.copy();proxy_env['PROXY_TEST_PORT']=str(proxy_port);proxy_env['TOKEN_FILE']=str(root/'token')
-    Path('/build/webterm/proxy-browser-fix').mkdir(parents=True,exist_ok=True)
+    proxy_report=REPORT.parent/'proxy-integration.json'
+    proxy_env['PROXY_TEST_REPORT']=str(proxy_report)
     proxy_run=subprocess.run(['python3',str(Path(__file__).with_name('url_proxy_integration.py'))],env=proxy_env,capture_output=True,text=True,timeout=60)
     (REPORT.parent/'proxy-integration.log').write_text(proxy_run.stdout+'\n'+proxy_run.stderr)
     check('existing URL proxy integration regression suite',proxy_run.returncode==0,proxy_run.stderr[-1000:])
-    proxy_report=Path('/build/webterm/proxy-browser-fix/integration.json')
-    if proxy_report.exists():
-        (REPORT.parent/'proxy-integration.json').write_text(proxy_report.read_text())
     report={'passed':len(checks),'failed':0,'checks':checks,'elapsed_s':round(time.monotonic()-started,3),'tools_list_bytes':len(json.dumps(discovery,separators=(',',':')).encode()),'binary':str(BIN)}
 except Exception as exc:
     error=exc

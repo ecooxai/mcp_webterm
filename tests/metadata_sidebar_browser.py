@@ -27,6 +27,17 @@ def navigation(command,evaluate,output):
             (Path(output)/'gesture-failure.png').write_bytes(base64.b64decode(shot['data']))
             raise AssertionError(name)
         checks.append(name)
+    def picker_layout():
+        return evaluate("""(()=>{
+            const select=document.querySelector('#workspace-select');
+            const add=document.querySelector('#workspace-create');
+            const left=select.getBoundingClientRect(), right=add.getBoundingClientRect();
+            return select.parentElement===add.parentElement &&
+                !select.parentElement.querySelector('h2, .eyebrow') &&
+                left.width>0 && right.width>0 && left.right<=right.left &&
+                left.top<right.bottom && right.top<left.bottom;
+        })()""")
+    expect('workspace select is to the left of add on desktop',picker_layout())
     time.sleep(.75)
     target=row();click(target['id']);time.sleep(.08);after=row(target['id'])
     expect('desktop single click toggles without activating',not after['active'] and after['expanded']!=target['expanded'] and after['paneVisible']==after['expanded'])
@@ -50,7 +61,9 @@ def navigation(command,evaluate,output):
     command('Emulation.setDeviceMetricsOverride',{'width':412,'height':820,'deviceScaleFactor':1,'mobile':True})
     command('Emulation.setTouchEmulationEnabled',{'enabled':True})
     evaluate("document.querySelector('#drawer-open').click()")
-    time.sleep(.8);target=row();click(target['id'],touch=True);time.sleep(.08);after=row(target['id'])
+    time.sleep(.8)
+    expect('workspace select is to the left of add in the mobile drawer',picker_layout())
+    target=row();click(target['id'],touch=True);time.sleep(.08);after=row(target['id'])
     expect('mobile single tap toggles without switching',not after['active'] and after['expanded']!=target['expanded'] and after['paneVisible']==after['expanded'])
     time.sleep(.75);click(target['id'],touch=True);time.sleep(.07);click(target['id'],touch=True);time.sleep(.15);after=row(target['id'])
     expect('mobile rapid double tap activates',after['active'] and after['expanded'])
@@ -67,14 +80,30 @@ def navigation(command,evaluate,output):
     command('Emulation.setTouchEmulationEnabled',{'enabled':False})
     command('Emulation.setDeviceMetricsOverride',{'width':1280,'height':800,'deviceScaleFactor':1,'mobile':False})
     time.sleep(.15)
+    target=row()
+    evaluate("(()=>{const s=document.querySelector('#workspace-select');s.value="+json.dumps(target['id'])+";s.dispatchEvent(new Event('change',{bubbles:true}));})()")
+    after=row(target['id'])
+    expect('workspace select activates and expands the chosen workspace',after['active'] and after['expanded'])
     evaluate("window.WebTermLog.open()")
     evaluate("document.querySelector('.tool-log-filters input[name=task]').value='Metadata read';document.querySelector('.tool-log-filters').requestSubmit()")
     log_row=None
     for _ in range(60):
-        log_row=evaluate("""(()=>{const s=[...document.querySelectorAll('.log-summary')].find(x=>x.textContent.startsWith('56/100 '));if(!s)return null;const card=s.closest('article')||s.parentElement;return{summary:s.textContent,task:card.querySelector('.log-task')?.textContent,workspace:card.querySelector('.log-workspace')?.textContent};})()""")
+        log_row=evaluate("""(()=>{
+            const s=[...document.querySelectorAll('.log-summary')].find(x=>x.textContent.startsWith('56/100 '));
+            if(!s)return null;
+            const card=s.closest('article'), tool=card.querySelector('.log-tool'), action=card.querySelector('.log-action');
+            const date=card.querySelector('.log-date'), age=card.querySelector('.log-age');
+            return {summary:s.textContent,task:card.querySelector('.log-task').textContent,
+                workspace:card.querySelector('.log-workspace').textContent,
+                tool:tool.textContent,action:action.textContent,
+                actionOnRight:!action.hidden && action.getBoundingClientRect().left>=tool.getBoundingClientRect().right,
+                age:age.textContent,ageOnRight:age.getBoundingClientRect().left>=date.getBoundingClientRect().right};
+        })()""")
         if log_row:break
         time.sleep(.1)
     expect('log UI shows workspace task and complete progress summary',bool(log_row and log_row['task']=='Metadata read' and log_row['workspace'].startswith('/') and len(log_row['summary'].split())==49))
+    expect('log UI shows read action to the right of webterm',log_row['tool']=='webterm' and log_row['action']=='read' and log_row['actionOnRight'])
+    expect('log UI shows relative call time to the right of the date',log_row['age'].endswith(' ago') and log_row['ageOnRight'])
     evaluate("(()=>{const s=[...document.querySelectorAll('.log-summary')].find(x=>x.textContent.startsWith('56/100 '));const card=s.closest('article');card.scrollIntoView({block:'start'});card.querySelector('.tool-log-row').click();})()")
     payload=None
     for _ in range(60):
@@ -87,6 +116,29 @@ def navigation(command,evaluate,output):
     expect('historical duplicate output is rendered once as text', historical=={'text':'HISTORICAL_SENTINEL','exit_code':0})
     shot=command('Page.captureScreenshot',{'format':'png','captureBeyondViewport':False})
     (Path(output)/'metadata-log-desktop.png').write_bytes(base64.b64decode(shot['data']))
+    choices=evaluate("""(()=>{
+        const input=document.querySelector('.tool-log-filters input[name=workspace]');
+        input.click();
+        const options=Array.from(input.list.options, option=>option.value);
+        const expected=JSON.parse(localStorage.getItem('webterm.recentWorkspaces')).map(id=>{
+            const button=document.querySelector('.workspace-group[data-id="'+id+'"] .workspace-name-button');
+            return button?.title.split(' · click to ')[0];
+        }).filter(Boolean);
+        return {options,expected};
+    })()""")
+    expect('workspace filter lists recently opened paths in order',len(choices['options'])>=2 and choices['options']==choices['expected'])
+    evaluate("""((workspace)=>{
+        const form=document.querySelector('.tool-log-filters');
+        form.elements.task.value='';
+        form.elements.workspace.value=workspace;
+        form.elements.workspace.dispatchEvent(new Event('change',{bubbles:true}));
+    })("""+json.dumps(choices['options'][0])+")")
+    for _ in range(60):
+        filtered=evaluate("Array.from(document.querySelectorAll('.tool-log-card .log-workspace'), item=>item.textContent)")
+        if filtered and all(path==choices['options'][0] for path in filtered):
+            break
+        time.sleep(.1)
+    expect('choosing a recent workspace applies the filter',bool(filtered) and all(path==choices['options'][0] for path in filtered))
     evaluate("window.WebTermLog.close()")
     report={'passed':len(checks),'failed':0,'checks':checks}
     (Path(output)/'metadata-sidebar-browser.json').write_text(json.dumps(report,indent=2))

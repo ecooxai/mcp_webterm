@@ -65,13 +65,11 @@
         <button id="drawer-scrim" class="drawer-scrim" type="button" aria-label="Close workspaces" tabindex="-1"></button>
         <aside id="sidebar" class="sidebar" aria-label="Workspace navigation">
           <div class="sidebar-header">
-            <div>
-              <p class="eyebrow">Navigation</p>
-              <h2>Workspaces</h2>
-            </div>
+            <select id="workspace-select" class="workspace-select" aria-label="Switch workspace" disabled>
+              <option>Select a workspace</option>
+            </select>
             <button id="workspace-create" class="icon-button capability-control" type="button" aria-label="Add workspace" title="Add workspace" hidden>+</button>
           </div>
-          <select id="workspace-select" class="workspace-select" aria-label="Switch workspace" hidden></select>
           <div id="workspace-list" class="workspace-list" role="tree" aria-label="Workspaces and terminals"></div>
           <div id="nav-empty" class="nav-empty" hidden>
             <p>No workspaces yet.</p>

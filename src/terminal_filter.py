@@ -93,5 +93,5 @@ def run(command: str, text: str, cwd: str, timeout: float = TIMEOUT, max_command
     return result
 
 if __name__ == '__main__':
-    request = json.loads(sys.stdin.buffer.read(2*1024*1024+1))
+    request = json.loads(sys.stdin.buffer.read(4*1024*1024+1))
     json.dump(run(request['command'], request['text'], request['cwd']), sys.stdout, ensure_ascii=True)

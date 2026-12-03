@@ -17,8 +17,12 @@ def exercise(rpc,check,workspace,other,tid,done,root):
     def args(cmd,**extra):
         return {'cmd':cmd,'workspace':str(workspace),'task':'Metadata read','summary':'55/100 Reading metadata and current progress',**extra}
     summary='56/100 '+' '.join(['current']*48)
-    result=call(args(f'webterm read {done["terminal_id"]}',summary=summary))
-    check('read supports explicit workspace task and 49-word summary',result['text']==done['text'])
+    current=rpc('tools/call',{'name':'webterm','arguments':{
+        'action':'read','terminal_id':done['terminal_id'],'workspace':str(workspace),
+        'task':'Metadata read','summary':summary,
+    }})['result']
+    check('read supports explicit workspace task and 49-word summary',
+          current.get('isError') is False and current['structuredContent']['text']==done['text'],current)
     result=call(args(f'webterm read {done["terminal_id"]} | head -n 1',task="Metadata $(touch meta-injected) ' \" ;"))
     check('metadata survives Bash pipeline',result['text']==done['text'].splitlines()[0]+'\n',result)
     check('metadata is not executed by outer shell',not (workspace/'meta-injected').exists())

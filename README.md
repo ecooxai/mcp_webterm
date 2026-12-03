@@ -10,13 +10,16 @@ Sign-out clears the password and revokes the active page session. Reload and fro
 The Colab gateway embeds a measured in-instance uptime panel and an explicit Start dev button in the overview and both native log aliases; viewing them does not start an instance.
 
 
-## Literal text payloads and fast sign-in
+## MCP terminal actions and workspace files
 
-Prefer `webterm({"cmd":"webterm run","workspace":"/home/dev/project/app","text":"code"})` and `webterm({"cmd":"webterm write ID --enter","text":"input"})`. The optional text payload is preserved literally and kept out of outer-shell parsing. Existing Bash pipeline calls work without `text`. The sign-in page now loads independently of the terminal application and is served locally by the Colab gateway. See [the command and sign-in guide](docs/webterm-command.md).
-
-## Bash-backed compact MCP interface
-
-Use **webterm({"cmd":"webterm read ID | grep error"})** for real Bash pipelines and native terminal controls. `webterm ls terminals` lists native IDs; old gateway aliases are different. The instance advertises `webterm` and native `get_image`; the Colab gateway adds only `colab(cmd)` for lifecycle management. Controls consume no persistent PTY slots, and long-running work uses `webterm run`. See [command syntax and migration](docs/webterm-command.md). Refresh client discovery after upgrading.
+Use `webterm` with `action` set to `bash`, `python`, `read`, `type`, or
+`destroy`. Bash and Python take source in `cmd` and an absolute `workspace`.
+Read returns up to the latest 1,000 words, capped at 8 KiB. Pass a `filter` such as
+`grep -nF 'error'` to search the full retained text before that limit.
+Type accepts literal text and key chords. The server also advertises
+`get_image`, `get_textfiles`, and `get_audios` for workspace files.
+See the [tool and CLI guide](docs/webterm-command.md) for examples and limits.
+Refresh client discovery after upgrading.
 
 ## Build and test
 
@@ -140,25 +143,15 @@ It creates disposable data and services, deliberately makes `tmux` fail, and ver
 
 ## Path-based MCP command workflow
 
-MCP initialization directs clients to use `bash` and `python` for builds, tests and
-debugging. `workspace_id` is an absolute folder path within configured workspace
-roots. First execution registers it once (canonical aliases share the same record).
-The browser tree displays folder paths and refreshes every five seconds. Browser
-HTTP routes retain numeric database IDs internally. Numeric MCP workspace IDs are rejected; refresh client schemas to use paths.
+The `workspace` argument for terminal actions and the `workspace_id`
+argument for file tools are absolute folders within configured roots. First
+execution registers the canonical folder. The browser tree shows workspace
+paths and refreshes every five seconds. Browser HTTP routes use numeric
+workspace IDs internally.
 
-`bash` / `python` accept `workspace_id`, `command` / `code`, `wait_s=20` (0–20),
-and `full_output=false`. Execution uses a real PTY and continues after the response.
-Completed commands return output and exit code; long commands return a running
-terminal handle. `terminal_read` and `terminal_capture` retrieve retained command
-output. Every terminal operation advertises the workspace folder argument.
-
-Above 2000 Unicode characters, default output is exactly first 200 plus last 800,
-with omitted-count metadata. Prefer `full_output=false`; true bypasses preview,
-not backend retention. Command records retain first 65536 + last 196608 characters;
-ordinary capture is limited to selected lines (up to 1000) / 256 KiB. The private
-`mcp-commands` state directory survives frontend restarts. Temporary source files
-are removed on completion. Explicit user build logs belong in the workspace/build
-directory rather than these runtime records.
+Bash and Python return a terminal handle for polling, input, and destruction.
+The private `mcp-commands` directory retains bounded command output across
+frontend restarts. Save longer logs directly in the workspace.
 
 For requested public development previews, clients are instructed to prefer
 `cloudflared tunnel --url http://127.0.0.1:PORT` in a second foreground terminal,
@@ -398,7 +391,7 @@ IDs and missing workspace arguments are rejected before execution. Browser
 internal database references do not change this MCP contract.
 
 
-## Compact MCP contracts (v4)
+## Legacy MCP contracts (v4)
 
 Colab `status`, `start`, `stop`, and `backup` return the same compact runtime view:
 `session`, `running`, `kind`, `phase`, `webterm_ready`, `operation_active`, and an
@@ -537,14 +530,17 @@ permitting general JavaScript eval.
 The header log icon opens MCP invocation history. `/log` opens the same view;
 behind colab_de it is `/webterm/log`, separate from the gateway's own `/log`.
 Search and filter by tool, task, workspace, or status; sort by date, duration,
-input size, or output size. Input/output panels load on demand. Polling occurs
-every five seconds and can be paused. Sign out is available inside this dialog.
+input size, or output size. The workspace filter suggests recently opened
+folders and accepts a typed path. Each row shows the call time and how long
+ago it started. Action-based WebTerm calls show their action beside the tool
+name. Input/output panels load on demand. Polling occurs every five seconds
+and can be paused. Sign out is available inside this dialog.
 
 Call history is stored beside the workspace database as `*.mcp-log.db`, mode
 0600, using SQLite WAL. It retains 2,000 completed invocation records, records
 running/error/success/interrupted states, and bounds large payloads. Known
 configured credentials and sensitive structured keys are redacted, as are native
-image payloads. As with any private command history, avoid putting credentials
+image and audio payloads. As with any private command history, avoid putting credentials
 in command text. Unfinished calls are marked interrupted after an HTTP-service
 restart. Preview and log APIs require the existing browser session or bearer
 credential; paths must remain inside a registered workspace and configured root.
@@ -573,29 +569,23 @@ python -m pytest tests/web/test_explorer_live.py -q
 
 ## Workspace-only commands and task continuity
 
-Use `webterm({"cmd":"webterm run","workspace":"/home/dev/project/app","text":"pwd","task":"App build verification","summary":"70/100 Parser fixed; verifying the build"})`.
-The workspace parameter sets the working directory for run/python and ordinary Bash, and scopes reads/writes. Do not repeat the path in cmd. Legacy positional paths still work; a conflicting path is rejected before execution.
-
-Choose a descriptive task name when work starts and reuse that exact name across related calls and follow-up chats. Avoid generic names such as `webterm`, `run`, or `task`. Summaries must start with an honest quality score `n/100` for the current work (100 = perfect), give concrete current status, and contain fewer than 50 words. Do not send progress numbers or claim completion before testing.
-
-The server tracks each task's total running time (latest call minus first call) and total call count; clients do not report them. The `/log` view shows both on every call and in a recent-task bar. If a task name has had no calls for 5 minutes and none are running, its next call starts a new task `NAME-2` (then `NAME-3`, ...) timed from that call.
-
-Modern Webterm MCP results contain terminal output in `structuredContent.text`, with `content: []` instead of a duplicate JSON text block. Error text and native image blocks are retained. Hidden legacy tools and the internal CLI/PTY protocol keep their existing keys. Clients must consume structuredContent; old clients that read only content will need updating. Log details also collapse duplicate payloads in historical entries without rewriting stored history.
-
+Use `webterm({"action":"bash","workspace":"/home/dev/project/app","cmd":"pwd","task":"App build verification","summary":"70/100 Checking the working directory"})`.
+Supply task and summary together for audit tracking. The server groups calls
+with the same task name and starts a new group after five minutes of inactivity
+when no calls are running.
 
 ## Portable GitHub releases
 
 Linux x86_64 releases include `webterm-linux-x86_64`, a versioned `.tar.gz` bundle, `BUILD-INFO.json`, and `SHA256SUMS`. The executable uses the normal GNU/glibc Linux ABI; Bash and Python 3 are still required for shell/MCP operations. No Rust compiler is needed on the target host. Check `BUILD-INFO.json` for the required GLIBC symbol version and shared libraries. Release building and verification are documented in [docs/releases.md](docs/releases.md).
 
 
-### Short output and error diagnostics (v0.2.2)
+### Terminal output and diagnostics
 
-Compact command text is limited by default to 1,000 Unicode characters: exactly the first 200 and last 800 when longer. The middle is omitted without rerunning the command. The result includes `omitted` and `read_more`, for example `webterm read 42 --full`. Run/python responses remain capped even with `--full`; use an explicit read to expand retained output, or `read ID --max-chars N` for a chosen budget. The retention limit still applies.
-
-Standard error is included in the returned `text`, not hidden in a separate field. Run commands retain a separate bounded stderr diagnostic copy, so an early error is not lost behind a noisy stdout tail. Both streams still behave as terminals. When diagnostics would otherwise be omitted, they are appended before applying the same preview budget. Filter/control/helper failures include their stderr too. A write reports only a compact receipt; use `webterm read ID` to see the command result, including stderr. The write input is never echoed in the receipt.
-
-Piped controls retain no new terminal: when `source_terminal_id` is available, the read-more hint explicitly refers to the original unfiltered terminal. Controls without an ID do not invent one. Structured lists remain paginated metadata; the preview applies to textual output and error messages. Shortening does not change command exit status.
-
+Bash and Python preview up to 1,000 Unicode characters, showing the first
+200 and the last 800 when text is longer. Diagnostic stderr is included in
+the command preview. Read uses the latest 1,000 words, and its `filter`
+searches retained text before applying that cap. Read and type reuse the
+returned terminal ID.
 
 ## Autoboot scripts
 

@@ -29,10 +29,13 @@ pub fn root(config: &Config, workspace: &str) -> Result<PathBuf> {
 }
 
 pub fn open(config: &Config, workspace: &str, requested: &str) -> Result<(File, PathBuf, PathBuf)> {
+    open_in_root(root(config, workspace)?, requested)
+}
+
+pub(crate) fn open_in_root(root: PathBuf, requested: &str) -> Result<(File, PathBuf, PathBuf)> {
     if requested.len() > 4096 || requested.contains('\0') {
         bail!("invalid file path");
     }
-    let root = root(config, workspace)?;
     let path = if Path::new(requested).is_absolute() {
         PathBuf::from(requested)
     } else {

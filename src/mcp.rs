@@ -7,6 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail};
+use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use axum::{
     Json, Router,
     body::{Body, to_bytes},
@@ -43,6 +44,7 @@ const MAX_TERMINALS: usize = 2_000;
 #[derive(Clone)]
 struct McpState {
     config: Arc<Config>,
+    web_password_hash: Option<String>,
 }
 
 /// Build the authenticated, stateless MCP Streamable HTTP routes.
@@ -51,6 +53,13 @@ struct McpState {
 /// application router. Both spellings are intentional because some MCP client
 /// URL normalizers retain a trailing slash.
 pub fn router(config: Config) -> Router {
+    router_with_password_hash(config, None)
+}
+
+pub(crate) fn router_with_password_hash(
+    config: Config,
+    web_password_hash: Option<String>,
+) -> Router {
     crate::audit::initialize(&config);
     Router::new()
         .route("/mcp", post(mcp_post))
@@ -58,6 +67,7 @@ pub fn router(config: Config) -> Router {
         .layer(middleware::from_fn(response_headers))
         .with_state(McpState {
             config: Arc::new(config),
+            web_password_hash,
         })
 }
 
@@ -85,7 +95,8 @@ async fn mcp_post(State(state): State<McpState>, request: Request<Body>) -> Resp
     }
 
     let bearer_configured = state.config.auth_token.is_some();
-    let password_configured = state.config.web_password.is_some();
+    let password_configured =
+        state.config.web_password.is_some() || state.web_password_hash.is_some();
     if !bearer_configured && !password_configured {
         return plain_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -98,11 +109,18 @@ async fn mcp_post(State(state): State<McpState>, request: Request<Body>) -> Resp
         .auth_token
         .as_deref()
         .is_some_and(|expected| authorized(headers, expected));
-    let password_ok = state
-        .config
-        .web_password
-        .as_deref()
-        .is_some_and(|expected| query_password_authorized(request.uri().query(), expected));
+    let supplied_password = supplied_query_password(request.uri().query());
+    let password_ok = supplied_password.is_some_and(|supplied| {
+        state
+            .config
+            .web_password
+            .as_deref()
+            .is_some_and(|expected| passwords_equal(supplied, expected))
+            || state
+                .web_password_hash
+                .as_deref()
+                .is_some_and(|hash| verify_password_hash(supplied, hash))
+    });
     if !bearer_ok && !password_ok {
         let mut response = plain_error(StatusCode::UNAUTHORIZED, "unauthorized");
         if bearer_configured {
@@ -366,8 +384,9 @@ async fn call_tool(config: Arc<Config>, params: Option<&Map<String, Value>>) -> 
             validate_optional_tracking(&arguments)?;
             let mut arguments = arguments;
             let display = optional_string(&arguments, "display")?
-                .unwrap_or(":0")
-                .to_owned();
+                .map(str::to_owned)
+                .or_else(crate::desktop::default_display)
+                .unwrap_or_else(|| ":0".to_owned());
             arguments.remove("display");
             arguments.remove("task");
             arguments.remove("summary");
@@ -869,15 +888,14 @@ fn computer_use_definition() -> Value {
             "description":"For type. A key chord or ordered list, e.g. Ctrl+L, Ctrl+Shift+Tab, Meta+D, Return, or Escape. Meta maps to Super."}
     });
     let batch_item = object_schema(properties.clone(), &["action"]);
-    properties["action"]["enum"] =
-        json!(["screenshot", "move", "click", "scroll", "drag", "type"]);
+    properties["action"]["enum"] = json!(["screenshot", "move", "click", "scroll", "drag", "type"]);
     properties["actions"] = json!({
         "type":"array","minItems":1,"maxItems":MAX_ACTIONS,"items":batch_item,
         "description":"Run known inputs in order and return a single JPEG. Omit the top-level action and its fields. Use separate calls for inputs that depend on an intermediate image."
     });
     properties["display"] = json!({
-        "type":"string","pattern":DISPLAY_PATTERN,"default":":0",
-        "description":"Local X11 display, e.g. :1 or :1.0."
+        "type":"string","pattern":DISPLAY_PATTERN,
+        "description":"Local X11 display, e.g. :1 or :1.0. Defaults to :0, or the lowest-numbered available display."
     });
     properties["settle_ms"] = json!({
         "type":"integer","minimum":0,"maximum":MAX_SETTLE_MS,
@@ -1275,6 +1293,7 @@ fn workspace_arg(
         .context(
             "workspace is not registered; run bash, python or terminal_create in this folder first",
         )?;
+    database.touch_workspace(workspace.id)?;
     Ok(Some(workspace))
 }
 
@@ -1289,6 +1308,8 @@ fn scoped_terminal(
         if terminal.workspace_id != workspace.id {
             bail!("terminal does not belong to workspace_id")
         }
+    } else {
+        database.touch_workspace(terminal.workspace_id)?;
     }
     Ok(terminal)
 }
@@ -1934,10 +1955,8 @@ fn truncate_utf8(mut value: String, maximum: usize) -> (String, bool) {
     (value, true)
 }
 
-fn query_password_authorized(query: Option<&str>, expected: &str) -> bool {
-    let Some(query) = query else {
-        return false;
-    };
+fn supplied_query_password(query: Option<&str>) -> Option<&str> {
+    let query = query?;
     let mut supplied = None;
     for pair in query.split('&') {
         let Some((key, value)) = pair.split_once('=') else {
@@ -1947,12 +1966,23 @@ fn query_password_authorized(query: Option<&str>, expected: &str) -> bool {
             continue;
         }
         if supplied.replace(value).is_some() {
-            return false;
+            return None;
         }
     }
     supplied
-        .filter(|value| value.len() == expected.len())
-        .is_some_and(|value| bool::from(value.as_bytes().ct_eq(expected.as_bytes())))
+}
+
+fn passwords_equal(supplied: &str, expected: &str) -> bool {
+    supplied.len() == expected.len() && bool::from(supplied.as_bytes().ct_eq(expected.as_bytes()))
+}
+
+fn verify_password_hash(supplied: &str, hash: &str) -> bool {
+    let Ok(hash) = PasswordHash::new(hash) else {
+        return false;
+    };
+    Argon2::default()
+        .verify_password(supplied.as_bytes(), &hash)
+        .is_ok()
 }
 
 fn authorized(headers: &HeaderMap, expected: &str) -> bool {
@@ -2189,6 +2219,43 @@ mod tests {
             .unwrap();
         assert_eq!(
             app.oneshot(duplicate).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn query_password_can_authenticate_with_browser_password_hash() {
+        use argon2::{PasswordHasher, password_hash::SaltString};
+
+        let temp = TempDir::new().unwrap();
+        let config = test_config(&temp);
+        let salt = SaltString::generate(&mut rand_core::OsRng);
+        let hash = Argon2::default()
+            .hash_password(b"test-password", &salt)
+            .unwrap()
+            .to_string();
+        let app = router_with_password_hash(config, Some(hash));
+
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp?password=test-password")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json")
+            .body(Body::from(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(json_body(response).await["result"], json!({}));
+
+        let wrong = Request::builder()
+            .method(Method::POST)
+            .uri("/mcp?password=wrong")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ACCEPT, "application/json")
+            .body(Body::from(r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#))
+            .unwrap();
+        assert_eq!(
+            app.oneshot(wrong).await.unwrap().status(),
             StatusCode::UNAUTHORIZED
         );
     }

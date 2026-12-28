@@ -81,7 +81,7 @@ def navigation(command,evaluate,output):
     command('Emulation.setDeviceMetricsOverride',{'width':1280,'height':800,'deviceScaleFactor':1,'mobile':False})
     time.sleep(.15)
     target=row()
-    evaluate("(()=>{const s=document.querySelector('#workspace-select');s.value="+json.dumps(target['id'])+";s.dispatchEvent(new Event('change',{bubbles:true}));})()")
+    evaluate("(()=>{document.querySelector('#workspace-select').focus();[...document.querySelectorAll('.workspace-option')].find(x=>x.dataset.id==="+json.dumps(target['id'])+").click();})()")
     after=row(target['id'])
     expect('workspace select activates and expands the chosen workspace',after['active'] and after['expanded'])
     evaluate("window.WebTermLog.open()")

@@ -34,8 +34,10 @@ curl https://webterm.example/mcp \
   --data '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"example","version":"1"}}}'
 ```
 
-For baseline compatibility, a configured development web password is also
-accepted as the single `passwd` query parameter for MCP compatibility (for example `?passwd=<configured-password>`).
+For baseline compatibility, the configured browser password is also accepted
+as the single `passwd` or `password` query parameter for MCP compatibility (for
+example `?passwd=<configured-password>`), whether that password is configured
+directly for development or verified through the production Argon2id hash file.
 Bearer tokens are never accepted in the URL, and browser session cookies do not
 authenticate MCP. A missing or incorrect credential returns `401`; a server
 without either configured credential returns `503`. Supplied browser `Origin`
@@ -112,8 +114,8 @@ Every mutation requires the session cookie, a matching `Origin`, and `X-CSRF-Tok
 - `POST /api/v1/workspaces` with `{"name":"…","path":"/allowed/folder"}` returns `201 {"workspace":…}`.
 - `PATCH /api/v1/workspaces/:id` with `{"name":"…"}` and/or `{"path":"…"}` returns the workspace wrapper.
 - `DELETE /api/v1/workspaces/:id` returns 204. If terminal records exist it requires `?force=true`, which stops them before removing records. Folders are never removed.
-- `POST /api/v1/workspaces/:id/terminals` with `{}` atomically chooses the first available positive integer name in that workspace. An explicit `{"name":"…","cols":80,"rows":24}` is also accepted. Dimensions default to 80×24.
-- `POST /api/v1/workspaces/:id/ensure-terminal` idempotently returns an existing running terminal or starts the workspace fallback `term1`. A stopped `term1` record is restarted in place with a fresh `pty-` session ID; its database ID, name, and workspace relationship are preserved. Concurrent calls share a `starting` lease and cannot create duplicate fallback terminals. The response includes `created` and `restarted` booleans.
+- `POST /api/v1/workspaces/:id/terminals` with `{}` atomically chooses the first available number as the name, padded to three digits (`001`, `002`, …). An explicit `{"name":"…","cols":80,"rows":24}` is also accepted. Dimensions default to 80×24.
+- `POST /api/v1/workspaces/:id/ensure-terminal` idempotently returns an existing running terminal or starts the workspace fallback `001`. A stopped `001` (or older `term1`) record is restarted in place with a fresh `pty-` session ID; its database ID, name, and workspace relationship are preserved. Concurrent calls share a `starting` lease and cannot create duplicate fallback terminals. The response includes `created` and `restarted` booleans.
 - `PATCH /api/v1/terminals/:id` with `{"name":"…"}` renames the record and returns the terminal wrapper.
 - `DELETE /api/v1/terminals/:id` stops its native or live legacy session, removes the record, and returns 204.
 
@@ -174,6 +176,13 @@ Other actions are `terminate` (SIGTERM) and `kill` (SIGKILL). Unknown parameters
 stale identities and foreign/protected processes are rejected. A higher nice
 number reduces CPU scheduling priority; range is -20 to 19.
 
+## Desktop clipboard
+
+`POST /api/v1/clipboard` (browser session, CSRF token and same origin) puts the body on
+the server's X11 clipboard: `text/plain`, or an image up to 32 MiB, which is stored as
+PNG. It needs `xclip` on the server. The web terminal calls it on paste; for an image it
+then sends Ctrl+V so that Claude Code, Codex and similar apps read it.
+
 ## Legacy prefix development proxy (compatibility only)
 
 Prefer `/TAIL?proxyport=PORT&QUERY` for new clients. The legacy
@@ -200,14 +209,19 @@ remain intact. WebSocket upgrades use the same routing and support explicit
 `/socket?proxyport=3000`. Generated port-popup links now use `/?proxyport=PORT`.
 Legacy `/proxy/PORT/` URLs remain a compatibility route, not the preferred UI.
 
-Because browsers do not propagate document queries to `/resource` URLs, a
-successful authenticated preview sets an HttpOnly, SameSite selection cookie.
-HTTP requests prefer an explicit `proxyport`, then a same-origin referrer with
-that parameter, then the selected-port cookie. `/?proxyport=0` clears selection
-and returns to the control UI. Control clients set `X-WebTerm-Control: 1` to
-ignore inherited selection; explicit query parameters still take priority.
-Control-terminal WebSocket URLs explicitly use `proxyport=0` without clearing
-selection. Auth cookies and bearer credentials are never forwarded to an app.
+Selection order: explicit `proxyport`, the `X-WebTerm-Control: 1` header (WebTerm
+itself), a same-origin referrer with that parameter, then the last previewed port,
+remembered in an HttpOnly, SameSite=Strict cookie. The cookie covers what a referrer
+cannot: WebSockets, nested modules and single-page app addresses. It never applies to
+paths WebTerm serves itself. Links followed inside an app are redirected to include
+`proxyport`, so reloading keeps working.
+
+Without `proxyport`, `/` opens the WebTerm UI. `/wt` opens it too, also from links
+inside a previewed app. A browser that opens `/?proxyport=PORT` signed out gets the
+sign-in page and continues to the app afterwards. This sets a second cookie that only
+permits previews; the console and its API do not accept it, and neither cookie is
+forwarded to an app. Browsers share cookies between ports of one host, so a server
+you open directly at `http://HOST:PORT` can see them.
 
 This is a SHARED-ORIGIN trusted-development preview, not an isolation boundary.
 There is one implicit active port per browser origin. For simultaneous preview

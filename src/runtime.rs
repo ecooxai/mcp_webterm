@@ -980,6 +980,9 @@ impl Session {
         command.cwd(&cwd);
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
+        if let Some(display) = crate::desktop::shell_display() {
+            command.env("DISPLAY", display);
+        }
         for key in [
             "TMUX",
             "TMUX_PANE",
@@ -1667,10 +1670,25 @@ pub fn serve(socket: &Path, database_path: &Path, options: RuntimeOptions) -> Re
     thread::Builder::new()
         .name("stopped-terminal-cleanup".to_owned())
         .spawn(move || loop {
-            if let Err(error) = crate::db::Database::open(&database_path)
-                .and_then(|database| database.delete_expired_stopped_terminals())
-            {
-                tracing::warn!(%error, "stopped terminal cleanup failed");
+            match crate::db::Database::open(&database_path) {
+                Ok(mut database) => {
+                    if let Err(error) = database.delete_expired_stopped_terminals() {
+                        tracing::warn!(%error, "stopped terminal cleanup failed");
+                    }
+                    match database.close_inactive_workspaces() {
+                        Ok(closed) => {
+                            for workspace in closed {
+                                tracing::info!(
+                                    id = workspace.id,
+                                    name = %workspace.name,
+                                    "closed workspace inactive for 3 days"
+                                );
+                            }
+                        }
+                        Err(error) => tracing::warn!(%error, "inactive workspace cleanup failed"),
+                    }
+                }
+                Err(error) => tracing::warn!(%error, "stopped terminal cleanup failed"),
             }
             thread::sleep(Duration::from_secs(60));
         })

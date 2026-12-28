@@ -15,7 +15,7 @@
   }
   async function login(password,persist=true){
     const epoch=generation;
-    const response=await fetch('/api/v1/login?proxyport=0',{method:'POST',credentials:'omit',cache:'no-store',headers:{'Content-Type':'application/json',Accept:'application/json','X-WebTerm-Control':'1'},body:JSON.stringify({password}),signal:AbortSignal.timeout(12000)});
+    const response=await fetch('/api/v1/login?proxyport=0',{method:'POST',credentials:'same-origin',cache:'no-store',headers:{'Content-Type':'application/json',Accept:'application/json','X-WebTerm-Control':'1'},body:JSON.stringify({password}),signal:AbortSignal.timeout(12000)});
     const text=await response.text();let body;try{body=JSON.parse(text);}catch(_){body={};}
     if(!response.ok){
       const error=new Error(response.status===401?'That password was not accepted. Try again.':response.status===429?'Too many attempts. Wait a minute, then try again.':'The workspace is starting or unavailable. Try again shortly.');
@@ -43,13 +43,13 @@
     const headers=new Headers(options.headers||{});headers.set('X-WebTerm-Session',auth.session_token);headers.set('X-WebTerm-Control','1');
     const method=(options.method||'GET').toUpperCase();
     if(!['GET','HEAD','OPTIONS'].includes(method))headers.set('X-CSRF-Token',auth.csrf_token);
-    const response=await fetch(target,{...options,headers,credentials:'omit',cache:'no-store'});
+    const response=await fetch(target,{...options,headers,credentials:'same-origin',cache:'no-store'});
     if(response.status===401&&retry){session=null;await getSession(true);return request(url,options,false);}
     return response;
   }
   async function logout(){
     const auth=session;clear();
-    if(auth)try{await fetch('/api/v1/logout?proxyport=0',{method:'POST',headers:{'X-WebTerm-Session':auth.session_token,'X-CSRF-Token':auth.csrf_token,'X-WebTerm-Control':'1'},credentials:'omit',cache:'no-store',signal:AbortSignal.timeout(5000)});}catch(_){}
+    if(auth)try{await fetch('/api/v1/logout?proxyport=0',{method:'POST',headers:{'X-WebTerm-Session':auth.session_token,'X-CSRF-Token':auth.csrf_token,'X-WebTerm-Control':'1'},credentials:'same-origin',cache:'no-store',signal:AbortSignal.timeout(5000)});}catch(_){}
   }
   function ensureWorker(){
     if(workerReady)return workerReady;

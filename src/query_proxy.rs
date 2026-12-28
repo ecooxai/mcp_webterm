@@ -77,6 +77,9 @@ pub fn selected(uri: &Uri, headers: &HeaderMap) -> Result<Option<u16>, &'static 
     if headers.get("x-webterm-control").is_some_and(|v| v == "1") {
         return Ok(None);
     }
+    if console_path(uri.path()) {
+        return Ok(None);
+    }
     if let Some(reference) = headers
         .get(header::REFERER)
         .and_then(|v| v.to_str().ok())
@@ -99,7 +102,14 @@ pub fn selected(uri: &Uri, headers: &HeaderMap) -> Result<Option<u16>, &'static 
         }
     }
 
-    Ok(None)
+    // WebSockets send no Referer, nested modules and stylesheets name their
+    // parent file, and single-page apps drop the query from the address.
+    if webterm_path(uri.path()) {
+        return Ok(None);
+    }
+    Ok(cookie_value(headers, COOKIE)
+        .and_then(|value| value.parse().ok())
+        .filter(|port| *port > 0))
 }
 
 pub fn upstream(uri: &Uri) -> Result<String, &'static str> {
@@ -115,17 +125,92 @@ pub fn upstream(uri: &Uri) -> Result<String, &'static str> {
     ))
 }
 
+/// Remembers the previewed port for requests that name it nowhere else.
 pub fn cookie(port: u16, secure: bool) -> String {
     format!(
-        "{COOKIE}={}; Path=/; Max-Age={}; HttpOnly; SameSite=Strict{}",
-        if port == 0 {
-            String::new()
-        } else {
-            port.to_string()
-        },
-        if port == 0 { 0 } else { 7200 },
+        "{COOKIE}={port}; Path=/; Max-Age=86400; HttpOnly; SameSite=Strict{}",
         if secure { "; Secure" } else { "" }
     )
+}
+
+pub fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(';'))
+        .find_map(|pair| {
+            let (key, value) = pair.trim().split_once('=')?;
+            (key == name).then_some(value)
+        })
+}
+
+/// `/wt` always opens WebTerm, even from a link inside a previewed app.
+fn console_path(path: &str) -> bool {
+    path == "/wt" || path == "/wt/"
+}
+
+/// Paths WebTerm serves itself. The remembered port never takes these over, so
+/// a preview cannot break a console that is open in another tab.
+fn webterm_path(path: &str) -> bool {
+    const ASSETS: [&str; 13] = [
+        "app.js",
+        "app.css",
+        "auth.js",
+        "login.js",
+        "explorer.js",
+        "explorer.css",
+        "tool-log.js",
+        "terminal-links.js",
+        "terminal-text.js",
+        "workspace-tools.js",
+        "model-viewer.min.js",
+        "process-monitor.js",
+        "process-monitor.css",
+    ];
+    console_path(path)
+        || [
+            "/",
+            "/log",
+            "/mcp",
+            "/health",
+            "/version",
+            "/webterm",
+            "/webterm-auth-sw.js",
+        ]
+        .contains(&path)
+        || ["/api/v1/", "/webterm/", "/proxy/", "/assets/vendor/"]
+            .iter()
+            .any(|prefix| path.starts_with(prefix))
+        || path
+            .strip_prefix("/assets/")
+            .is_some_and(|name| ASSETS.contains(&name))
+}
+
+/// Whether the browser is opening a page, as opposed to loading part of one.
+/// Browsers omit Sec-Fetch headers on plain HTTP, so Accept decides there.
+pub fn navigation(headers: &HeaderMap) -> bool {
+    if headers.contains_key(header::UPGRADE) {
+        return false;
+    }
+    match headers.get("sec-fetch-mode") {
+        Some(mode) => mode == "navigate",
+        None => headers
+            .get(header::ACCEPT)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.contains("text/html")),
+    }
+}
+
+/// Where a page opened without `proxyport` belongs, so that its address keeps
+/// the port for reloads and for its own requests.
+pub fn canonical(uri: &Uri, headers: &HeaderMap, port: u16) -> Option<String> {
+    let path = uri.path_and_query()?.as_str();
+    // `//host/` in a Location header would leave this site.
+    if port == 0 || path.starts_with("//") || path.starts_with("/\\") || !navigation(headers) {
+        return None;
+    }
+    matches!(split_query(uri.query()), Ok((None, _))).then(|| redirect(path, port, None))
 }
 
 pub fn redirect(value: &str, port: u16, public_host: Option<&str>) -> String {
@@ -215,12 +300,51 @@ mod tests {
         assert_eq!(split_query(Some("proxyport=0")).unwrap().0, Some(0));
     }
     #[test]
-    fn explicit_then_control_then_reference_ignores_cookies() {
+    fn remembered_port_covers_app_requests_but_not_webterm() {
         let mut h = HeaderMap::new();
         h.insert(
             header::COOKIE,
-            HeaderValue::from_static("webterm_proxyport=3000"),
+            HeaderValue::from_static("a=b; webterm_proxyport=3000"),
         );
+        let port = |path: &str| selected(&path.parse().unwrap(), &h).unwrap();
+        for path in [
+            "/socket",
+            "/src/nested.js",
+            "/assets/index-1.js",
+            "/dashboard",
+        ] {
+            assert_eq!(port(path), Some(3000), "{path}");
+        }
+        for path in [
+            "/",
+            "/wt",
+            "/log",
+            "/mcp",
+            "/api/v1/session",
+            "/assets/app.js",
+            "/assets/vendor/xterm.js",
+        ] {
+            assert_eq!(port(path), None, "{path}");
+        }
+        assert_eq!(port("/wt?proxyport=4000"), Some(4000));
+    }
+    #[test]
+    fn page_addresses_keep_the_port() {
+        let mut h = HeaderMap::new();
+        h.insert(header::ACCEPT, HeaderValue::from_static("text/html,*/*"));
+        let to = |path: &str, h: &HeaderMap| canonical(&path.parse().unwrap(), h, 3000);
+        assert_eq!(
+            to("/about?x=1", &h).as_deref(),
+            Some("/about?x=1&proxyport=3000")
+        );
+        assert_eq!(to("/about?proxyport=3000", &h), None);
+        assert_eq!(to("//evil.test/", &h), None);
+        h.insert("sec-fetch-mode", HeaderValue::from_static("cors"));
+        assert_eq!(to("/about", &h), None);
+    }
+    #[test]
+    fn explicit_then_control_then_reference() {
+        let mut h = HeaderMap::new();
         h.insert(header::HOST, HeaderValue::from_static("example.test"));
         h.insert("x-forwarded-proto", HeaderValue::from_static("https"));
         assert_eq!(selected(&"/resource".parse().unwrap(), &h).unwrap(), None);
@@ -232,6 +356,7 @@ mod tests {
             selected(&"/resource".parse().unwrap(), &h).unwrap(),
             Some(4000)
         );
+        assert_eq!(selected(&"/wt".parse().unwrap(), &h).unwrap(), None);
         h.insert("x-webterm-control", HeaderValue::from_static("1"));
         assert_eq!(
             selected(&"/api/v1/session".parse().unwrap(), &h).unwrap(),

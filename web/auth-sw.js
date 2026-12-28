@@ -1,5 +1,5 @@
 'use strict';
-// No cookies or persistent credentials. Only private raw-file requests are handled.
+// WebTerm itself is cookie-free; same-origin credentials are included only so outer authenticated previews can proxy requests.
 const owners=new Map();
 self.addEventListener('install',event=>event.waitUntil(self.skipWaiting()));
 self.addEventListener('activate',event=>event.waitUntil(self.clients.claim()));
@@ -7,7 +7,7 @@ self.addEventListener('message',event=>{
   if(event.data?.type==='webterm-claim'&&event.source?.url&&isConsole(event.source.url))event.waitUntil(self.clients.claim());
 });
 function isConsole(url){
-  const u=new URL(url);return u.origin===self.location.origin&&['/','/log','/webterm/','/webterm/log'].includes(u.pathname)&&(!u.searchParams.has('proxyport')||u.searchParams.get('proxyport')==='0');
+  const u=new URL(url);return u.origin===self.location.origin&&['/','/wt','/wt/','/log','/webterm/','/webterm/log'].includes(u.pathname)&&(!u.searchParams.has('proxyport')||u.searchParams.get('proxyport')==='0');
 }
 async function credential(event){
   const owner=owners.get(event.clientId)||event.clientId;
@@ -31,6 +31,6 @@ self.addEventListener('fetch',event=>{
     const headers=new Headers(event.request.headers);headers.set('X-WebTerm-Session',token);headers.set('X-WebTerm-Control','1');
     url.searchParams.set('proxyport','0');
     // Preserve Range and response streaming for video/audio/model resources.
-    return fetch(url,{method:event.request.method,headers,credentials:'omit',cache:'no-store',redirect:'error',signal:event.request.signal});
+    return fetch(url,{method:event.request.method,headers,credentials:'same-origin',cache:'no-store',redirect:'error',signal:event.request.signal});
   })());
 });

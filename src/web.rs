@@ -44,6 +44,7 @@ const LOGIN_LIMIT_GLOBAL: usize = 50;
 const WS_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
 const WS_IO_TIMEOUT: Duration = Duration::from_secs(10);
 const WS_QUEUE_CAPACITY: usize = 8;
+const MAX_CLIPBOARD_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -62,6 +63,9 @@ struct BrowserAuth {
 
 struct BrowserSession {
     csrf_token: String,
+    preview_token: String,
+    /// Folders that open HTML previews may load from, keyed by the ticket in their URL.
+    sites: HashMap<String, PathBuf>,
     expires_at: Instant,
 }
 
@@ -97,7 +101,7 @@ pub fn router(config: Config) -> Result<Router> {
 }
 
 fn router_with_auth(config: Config, password_hash: Option<String>, ttl: Duration) -> Router {
-    let mcp_router = crate::mcp::router(config.clone());
+    let mcp_router = crate::mcp::router_with_password_hash(config.clone(), password_hash.clone());
     let state = AppState {
         config: Arc::new(config),
         browser_auth: Arc::new(BrowserAuth {
@@ -112,15 +116,20 @@ fn router_with_auth(config: Config, password_hash: Option<String>, ttl: Duration
     Router::new()
         .route("/", get(index))
         .route("/log", get(index))
+        .route("/wt", get(index))
+        .route("/wt/", get(index))
         .route("/assets/explorer.js", get(explorer_js))
         .route("/assets/explorer.css", get(explorer_css))
         .route("/assets/tool-log.js", get(logs_js))
         .route("/assets/terminal-links.js", get(terminal_links_js))
+        .route("/assets/terminal-text.js", get(terminal_text_js))
         .route("/assets/workspace-tools.js", get(workspace_tools_js))
         .route("/assets/model-viewer.min.js", get(model_viewer_js))
         .route("/api/v1/files/list", get(explorer_list))
         .route("/api/v1/files/preview", get(explorer_preview))
         .route("/api/v1/files/resolve", get(explorer_resolve))
+        .route("/api/v1/files/site", post(explorer_site))
+        .route("/api/v1/files/site/{ticket}/{*path}", get(explorer_site_file))
         .route("/api/v1/workspace-activity", get(workspace_activity))
         .route("/api/v1/git/status", get(workspace_git_status))
         .route("/api/v1/git/diff", get(workspace_git_diff))
@@ -149,6 +158,7 @@ fn router_with_auth(config: Config, password_hash: Option<String>, ttl: Duration
         .route("/api/v1/session", get(auth_session))
         .route("/api/v1/login", post(login))
         .route("/api/v1/logout", post(logout))
+        .route("/api/v1/preview", post(allow_previews))
         .route("/api/v1/metrics", get(browser_metrics))
         .route("/api/v1/processes", get(browser_processes))
         .route("/api/v1/processes/{pid}", get(browser_process_detail))
@@ -181,6 +191,11 @@ fn router_with_auth(config: Config, password_hash: Option<String>, ttl: Duration
             axum::routing::patch(update_terminal).delete(delete_terminal),
         )
         .route("/api/v1/terminals/{id}/ws", get(terminal_websocket))
+        .route(
+            "/api/v1/clipboard",
+            post(set_desktop_clipboard)
+                .layer(axum::extract::DefaultBodyLimit::max(MAX_CLIPBOARD_BYTES)),
+        )
         .route("/api/v1/status", get(bearer_status))
         .route("/api/v1/preview-ports", get(preview_ports))
         .fallback(|| async { StatusCode::NOT_FOUND })
@@ -472,6 +487,8 @@ fn create_browser_session(state: &AppState) -> (String, String) {
         session_id.clone(),
         BrowserSession {
             csrf_token: csrf_token.clone(),
+            preview_token: uuid::Uuid::new_v4().simple().to_string(),
+            sites: HashMap::new(),
             expires_at: Instant::now() + state.browser_auth.ttl,
         },
     );
@@ -555,18 +572,17 @@ async fn browser_folders(
 }
 
 fn folder_listing(config: &Config, requested: Option<&FsPath>) -> Result<FolderListing> {
-    crate::db::ensure_default_workspace_folder(config)?;
     let roots = crate::db::canonical_workspace_roots(config)?;
-    let preferred = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .map(|home| home.join("project"));
+    // Adding a workspace starts in ~/project, or in ~ when that is missing.
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let preferred = home.map(|home| [home.join("project"), home]);
     let requested = requested
         .map(PathBuf::from)
         .or_else(|| {
-            preferred.filter(|path| {
-                path.canonicalize()
-                    .ok()
-                    .is_some_and(|path| roots.iter().any(|root| path.starts_with(root)))
+            preferred.into_iter().flatten().find(|path| {
+                path.canonicalize().is_ok_and(|path| {
+                    path.is_dir() && roots.iter().any(|root| path.starts_with(root))
+                })
             })
         })
         .unwrap_or_else(|| roots[0].clone());
@@ -821,6 +837,8 @@ fn ensure_terminal_for_workspace(
     workspace_id: i64,
 ) -> Result<EnsureTerminalResponse> {
     let mut database = Database::open_config(config)?;
+    database.workspace_by_id(workspace_id)?;
+    database.touch_workspace(workspace_id)?;
     let terminals = TerminalManager::new(config)?;
     let now = unix_timestamp()?;
     for terminal in database.list_terminals(Some(workspace_id))? {
@@ -867,12 +885,12 @@ fn ensure_terminal_for_workspace(
     ) && !terminals.has_session(&reservation.terminal.tmux_session)?
     {
         database.set_terminal_status(reservation.terminal.id, "stopped")?;
-        return Err(error).context("start fallback terminal term1");
+        return Err(error).context("start fallback terminal 001");
     }
     if let Err(error) = terminals.resize(&reservation.terminal.tmux_session, 80, 24) {
         terminals.stop(&reservation.terminal.tmux_session)?;
         database.set_terminal_status(reservation.terminal.id, "stopped")?;
-        return Err(error).context("resize fallback terminal term1");
+        return Err(error).context("resize fallback terminal 001");
     }
     let terminal = database.set_terminal_status(reservation.terminal.id, "running")?;
     Ok(EnsureTerminalResponse {
@@ -898,7 +916,7 @@ fn wait_for_starting_terminal(
         }
         std::thread::sleep(Duration::from_millis(25));
     }
-    bail!("terminal term1 is still starting; retry in a moment")
+    bail!("terminal 001 is still starting; retry in a moment")
 }
 
 fn unix_timestamp() -> Result<i64> {
@@ -931,6 +949,7 @@ async fn create_terminal(
         move || {
             let mut database = Database::open_config(&config)?;
             let workspace = database.workspace_by_id(workspace_id)?;
+            database.touch_workspace(workspace.id)?;
             let terminal = match request.name.as_deref() {
                 Some(name) => database.reserve_terminal(workspace.id, name)?,
                 None => database.reserve_default_terminal(workspace.id)?,
@@ -1012,7 +1031,9 @@ async fn terminal_websocket(
     let prepared = tokio::task::spawn_blocking({
         let config = config.clone();
         move || -> Result<PreparedTerminalSocket> {
-            let terminal = Database::open_config(&config)?.terminal_by_id(id)?;
+            let database = Database::open_config(&config)?;
+            let terminal = database.terminal_by_id(id)?;
+            database.touch_workspace(terminal.workspace_id)?;
             let manager = TerminalManager::new(&config)?;
             if !manager.has_session(&terminal.tmux_session)? {
                 bail!("terminal is not running")
@@ -1598,6 +1619,23 @@ where
             (StatusCode::INTERNAL_SERVER_ERROR, "request failed").into_response()
         }
     }
+}
+
+/// Copies the browser's clipboard to the server's desktop clipboard.
+async fn set_desktop_clipboard(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Some(response) = mutation_rejection(&state, &headers) {
+        return response;
+    }
+    let content_type = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("")
+        .to_owned();
+    empty_api_task(move || crate::desktop::set_clipboard(&content_type, &body)).await
 }
 
 async fn empty_api_task<F>(task: F) -> Response

@@ -17,6 +17,7 @@
     <link rel="stylesheet" href="/assets/explorer.css">
     <script defer src="/assets/explorer.js"></script>
     <script defer src="/assets/tool-log.js"></script>
+    <script defer src="/assets/terminal-text.js"></script>
     <script defer src="/assets/terminal-links.js"></script>
     <script defer src="/assets/workspace-tools.js"></script>
     <script defer src="/assets/app.js"></script>
@@ -65,9 +66,8 @@
         <button id="drawer-scrim" class="drawer-scrim" type="button" aria-label="Close workspaces" tabindex="-1"></button>
         <aside id="sidebar" class="sidebar" aria-label="Workspace navigation">
           <div class="sidebar-header">
-            <select id="workspace-select" class="workspace-select" aria-label="Switch workspace" disabled>
-              <option>Select a workspace</option>
-            </select>
+            <input id="workspace-select" class="workspace-select" type="text" role="combobox" placeholder="Select a workspace" aria-label="Switch workspace" aria-autocomplete="list" aria-expanded="false" aria-controls="workspace-options" autocomplete="off" autocapitalize="off" spellcheck="false" disabled>
+            <div id="workspace-options" class="workspace-options" role="listbox" aria-label="Available workspaces" hidden></div>
             <button id="workspace-create" class="icon-button capability-control" type="button" aria-label="Add workspace" title="Add workspace" hidden>+</button>
           </div>
           <div id="workspace-list" class="workspace-list" role="tree" aria-label="Workspaces and terminals"></div>
@@ -120,7 +120,7 @@
             <button type="button" data-terminal-key="up" aria-label="Up arrow" title="Up arrow"><span aria-hidden="true">↑</span></button>
             <button type="button" data-terminal-key="down" aria-label="Down arrow" title="Down arrow"><span aria-hidden="true">↓</span></button>
             <button type="button" data-terminal-key="right" aria-label="Right arrow" title="Right arrow"><span aria-hidden="true">→</span></button>
-            <button id="mouse-mode-key" type="button" aria-label="Application mouse mode" title="Mouse reports go to the app · click to select text locally (or Shift+drag)" aria-pressed="true"><span aria-hidden="true">◉</span></button>
+            <button id="mouse-mode-key" type="button" aria-label="Application mouse mode" title="Clicks and wheel go to the app · dragging always selects text" aria-pressed="true"><span aria-hidden="true">◉</span></button>
             <button id="copy-key" type="button" aria-label="Copy selection" title="Copy selection"><span aria-hidden="true">⧉</span></button>
             <button id="paste-key" type="button" aria-label="Paste from clipboard" title="Paste from clipboard"><span aria-hidden="true">▣</span></button>
           </nav>

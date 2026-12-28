@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.17 - 2026-12-28
+
+- The web terminal is drawn as ordinary page text, scrollback included, so it can be selected natively on touch screens and desktops. Output pauses while text is selected, and a Copy button appears 30px below the selection. Dragging always selects; clicks and the wheel still go to apps that use the mouse.
+- Pasting also fills the server's desktop clipboard. Pasting an image sends it there as PNG and then presses Ctrl+V in the terminal, for apps such as Claude Code and Codex. Requires `xclip`.
+- New shells and `computer_use` default to display `:0`, or the lowest-numbered usable display.
+- The workspace selector is a search input with a popup list, fuzzy matches first. The selected workspace moves to the top with its folder shown below it.
+- New terminals are named `001`, `002`, `003`… and tabs run left to right by creation time. Double-click a tab to rename it, close it or move it left; the order you set is kept in that browser.
+- The file viewer opens images and videos at 100%, or 50%, 20%… when they are too large, with zoom icons. HTML files run with scripts and styles in a sandboxed frame that may ask for camera, microphone and location, and that unloads while hidden. File previews also work over plain HTTP.
+- Workspace roots default to `/`; adding a workspace starts in `~/project`, or `~`.
+- `/?proxyport=PORT` works directly in a signed-in browser and keeps the port for links, nested modules, WebSockets and reloads. `/` without it, and `/wt`, open WebTerm.
+- Workspaces not opened for three days and without a running terminal are removed from the list. Their folders are not touched.
+- Releases include a Linux arm64 build. Both builds need glibc 2.35 or newer.
+
 ## 0.2.16 - 2026-12-03
 
 - Run up to eight ordered `computer_use` inputs per call and return one JPEG. Input calls default to a 150 ms settle delay, screenshot-only calls capture immediately, and `settle_ms` overrides either default.

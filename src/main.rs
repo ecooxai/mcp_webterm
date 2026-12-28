@@ -546,8 +546,7 @@ async fn runtime_ready(client: &runtime::RuntimeClient) -> Result<bool> {
 async fn serve(mut config: Config, runtime: Option<ProcessCommand>) -> Result<()> {
     let generated_password = if runtime.is_some() {
         if config.workspace_roots.is_empty() {
-            let root = std::env::current_dir().context("resolve startup workspace root")?;
-            config.workspace_roots.push(root);
+            config.workspace_roots.push(std::path::PathBuf::from("/"));
         }
         if config.web_password.is_none() && config.web_password_hash_file.is_none() {
             let password = uuid::Uuid::new_v4().simple().to_string();

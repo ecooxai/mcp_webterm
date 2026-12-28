@@ -84,7 +84,7 @@ Browser sessions use an in-memory session/CSRF pair, a fixed expiry, same-origin
 
 ## Workspaces
 
-Workspace folders must exist and resolve inside one of the canonical `workspace_roots`. The CLI never creates or deletes the folder itself. Names and paths are unique.
+Workspace folders must exist and resolve inside one of the canonical `workspace_roots`. The default root is `/`, so any folder the service user can access may be opened; set narrower roots to restrict it. The CLI never creates or deletes the folder itself. Names and paths are unique.
 Names cannot be purely numeric because numeric selectors refer to record IDs.
 
 ```sh
@@ -225,7 +225,7 @@ The normal WebTerm config still controls the main/control listener. Example:
     database_path = "/var/lib/webterm/webterm.db"
     runtime_socket = "/var/lib/webterm/runtime.sock"
     tmux_socket = "/var/lib/webterm/tmux.sock"
-    workspace_roots = ["/home/admin/project"]
+    workspace_roots = ["/"]
     auth_token_file = "/etc/webterm/token"
 
 When webterm serve starts, it also binds the URL proxy to 0.0.0.0:1080. Permit
@@ -367,14 +367,19 @@ remain intact. WebSocket upgrades use the same routing and support explicit
 `/socket?proxyport=3000`. Generated port-popup links now use `/?proxyport=PORT`.
 Legacy `/proxy/PORT/` URLs remain a compatibility route, not the preferred UI.
 
-Because browsers do not propagate document queries to `/resource` URLs, a
-successful authenticated preview sets an HttpOnly, SameSite selection cookie.
-HTTP requests prefer an explicit `proxyport`, then a same-origin referrer with
-that parameter, then the selected-port cookie. `/?proxyport=0` clears selection
-and returns to the control UI. Control clients set `X-WebTerm-Control: 1` to
-ignore inherited selection; explicit query parameters still take priority.
-Control-terminal WebSocket URLs explicitly use `proxyport=0` without clearing
-selection. Auth cookies and bearer credentials are never forwarded to an app.
+Selection order: explicit `proxyport`, the `X-WebTerm-Control: 1` header (WebTerm
+itself), a same-origin referrer with that parameter, then the last previewed port,
+remembered in an HttpOnly, SameSite=Strict cookie. The cookie covers what a referrer
+cannot: WebSockets, nested modules and single-page app addresses. It never applies to
+paths WebTerm serves itself. Links followed inside an app are redirected to include
+`proxyport`, so reloading keeps working.
+
+Without `proxyport`, `/` opens the WebTerm UI. `/wt` opens it too, also from links
+inside a previewed app. A browser that opens `/?proxyport=PORT` signed out gets the
+sign-in page and continues to the app afterwards. This sets a second cookie that only
+permits previews; the console and its API do not accept it, and neither cookie is
+forwarded to an app. Browsers share cookies between ports of one host, so a server
+you open directly at `http://HOST:PORT` can see them.
 
 This is a SHARED-ORIGIN trusted-development preview, not an isolation boundary.
 There is one implicit active port per browser origin. For simultaneous preview
@@ -522,11 +527,18 @@ Open in viewer) for the Viewer tab. The newest selection goes first; previous
 preview cards remain below and can be collapsed or revisited. Each card displays
 the absolute path, type, size, copy-path control, and download link. Text previews
 are bounded to 256 KiB, with a visible truncation notice. Images, native browser
-audio/video players, static HTML, and interactive GLB models are supported.
+audio/video players, live HTML, and interactive GLB models are supported.
 Media delivery supports HEAD and single byte ranges for seeking. Codec support
-depends on the browser. HTML previews load relative workspace assets but disable
-scripts, forms, and parent navigation. Use an application port preview for an
-interactive HTML application. GLB rendering uses the locally vendored Apache-2.0
+depends on the browser. In the Viewer tab, images and videos open at 100%, or at 50%,
+20% and so on when they are larger than the viewer; use the zoom icons at the top right.
+
+HTML previews run in a sandboxed frame with scripts and styles enabled, and may ask for
+the camera, microphone, location and other common permissions (browsers allow these only
+over HTTPS or on localhost). A page is unloaded while it is not visible and loaded again
+when it is shown. It can load files from its own folder and below, except hidden files,
+and has no access to WebTerm's session, API or stored password. For the same reason it has
+no localStorage or cookies; use a port preview for an app that needs them. A page can also
+send what it reads to the internet, so open only HTML you trust. GLB rendering uses the locally vendored Apache-2.0
 model-viewer package; the main application permits its WebAssembly without
 permitting general JavaScript eval.
 
@@ -563,6 +575,7 @@ New read-only HTTP routes:
 - `GET /api/v1/files/list?workspace_id=<id-or-path>&path=<relative-or-absolute>&offset=0`
 - `GET /api/v1/files/preview?workspace_id=<id-or-path>&path=<file>`
 - `GET|HEAD /api/v1/files/raw/<workspace-id>/<relative-path>`
+- `POST /api/v1/files/site` with `{"workspace_id":"…","path":"…"}` — returns a `url` that serves the file and its folder without a session header until the browser session ends
 - `GET /api/v1/files/resolve?workspace_id=<id-or-path>&terminal_id=<id>&text=<path-or-name>` — resolves text clicked in a terminal: exact paths relative to the terminal's foreground cwd or the workspace, else a bounded file-name search (cwd first, hidden and build directories skipped).
 - `GET /api/v1/workspace-activity?workspace_id=<id>` — processes started from the workspace's terminals or running with a cwd inside it, plus their proxyable listening ports (the workspace row's ▶ run panel; ports open in a Webview tab via `/proxy/<port>/`).
 - `GET /api/v1/git/status?workspace_id=<id>` — branch, upstream, ahead/behind and changed files limited to the workspace (the row's git panel).
@@ -592,7 +605,7 @@ when no calls are running.
 
 ## Portable GitHub releases
 
-Linux x86_64 releases include `webterm-linux-x86_64`, a versioned `.tar.gz` bundle, `BUILD-INFO.json`, and `SHA256SUMS`. The executable uses the normal GNU/glibc Linux ABI; Bash and Python 3 are still required for shell/MCP operations. No Rust compiler is needed on the target host. Check `BUILD-INFO.json` for the required GLIBC symbol version and shared libraries. Release building and verification are documented in [docs/releases.md](docs/releases.md).
+GitHub releases include `webterm-linux-x86_64`, `webterm-linux-arm64` and `SHA256SUMS`; both builds need glibc 2.35 or newer. `deploy/build-release.sh` builds an x86_64 `.tar.gz` bundle with `BUILD-INFO.json`. The executable uses the normal GNU/glibc Linux ABI; Bash and Python 3 are still required for shell/MCP operations. No Rust compiler is needed on the target host. Check `BUILD-INFO.json` for the required GLIBC symbol version and shared libraries. Release building and verification are documented in [docs/releases.md](docs/releases.md).
 
 
 ### Terminal output and diagnostics

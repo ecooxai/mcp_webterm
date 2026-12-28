@@ -22,6 +22,12 @@ async fn terminal_links_js() -> Response {
         "text/javascript; charset=utf-8",
     )
 }
+async fn terminal_text_js() -> Response {
+    html_response(
+        include_str!("../web/terminal-text.js"),
+        "text/javascript; charset=utf-8",
+    )
+}
 async fn explorer_css() -> Response {
     html_response(
         include_str!("../web/explorer.css"),
@@ -216,6 +222,92 @@ async fn explorer_raw(
         Ok(Err(e)) => return api_error(e),
         Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
     };
+    // Static workspace documents cannot run scripts, navigate the parent, submit forms, or make network API calls.
+    send_file(file, &canonical, &headers, "sandbox allow-same-origin; default-src 'none'; script-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'").await
+}
+#[derive(Deserialize)]
+struct SiteRequest {
+    workspace_id: String,
+    path: String,
+}
+/// Issues a URL from which a browser can load one file and its neighbours without
+/// a session header: pages in a sandboxed frame have no origin and cannot send one.
+async fn explorer_site(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(request): Json<SiteRequest>,
+) -> Response {
+    if let Some(response) = mutation_rejection(&state, &headers) {
+        return response;
+    }
+    let config = state.config.clone();
+    let opened = tokio::task::spawn_blocking(move || {
+        crate::workspace_files::open(&config, &request.workspace_id, &request.path)
+    })
+    .await;
+    let canonical = match opened {
+        Ok(Ok((_, canonical, _))) => canonical,
+        Ok(Err(e)) => return api_error(e),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    let (Some(folder), Some(name)) = (canonical.parent(), canonical.file_name()) else {
+        return StatusCode::BAD_REQUEST.into_response();
+    };
+    let Some((id, _, _)) = current_session(&state, &headers) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let mut sessions = lock(&state.browser_auth.sessions);
+    let Some(session) = sessions.get_mut(&id) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let known = session.sites.iter().find(|(_, path)| *path == folder).map(|(ticket, _)| ticket.clone());
+    let ticket = known.unwrap_or_else(|| {
+        if session.sites.len() >= 256 {
+            session.sites.clear();
+        }
+        let ticket = uuid::Uuid::new_v4().simple().to_string();
+        session.sites.insert(ticket.clone(), folder.to_path_buf());
+        ticket
+    });
+    drop(sessions);
+    let name: String = name.to_string_lossy().bytes().map(|b| match b {
+        b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' => (b as char).to_string(),
+        _ => format!("%{b:02X}"),
+    }).collect();
+    no_store(Json(serde_json::json!({"url": format!("/api/v1/files/site/{ticket}/{name}")})).into_response())
+}
+async fn explorer_site_file(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((ticket, path)): Path<(String, String)>,
+) -> Response {
+    let now = Instant::now();
+    let folder = lock(&state.browser_auth.sessions)
+        .values()
+        .filter(|session| session.expires_at > now)
+        .find_map(|session| session.sites.get(&ticket).cloned());
+    let Some(folder) = folder else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let root = folder.clone();
+    let opened = tokio::task::spawn_blocking(move || crate::workspace_files::open_in_root(root, &path)).await;
+    let Ok(Ok((file, canonical, _))) = opened else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    // Page scripts can read what they load, so keep .env, .git, .ssh and the like out of reach.
+    let hidden = canonical.strip_prefix(&folder).map_or(true, |relative| {
+        relative.components().any(|part| part.as_os_str().to_string_lossy().starts_with('.'))
+    });
+    if hidden {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    // Without allow-same-origin the page cannot reach WebTerm's storage or API, even in its own tab.
+    let mut response = send_file(file, &canonical, &headers, "sandbox allow-scripts allow-forms allow-modals allow-popups allow-downloads allow-pointer-lock allow-presentation; frame-ancestors 'self'").await;
+    // The page has an opaque origin: its modules, fonts and fetches need CORS.
+    response.headers_mut().insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
+    response
+}
+async fn send_file(file: std::fs::File, canonical: &std::path::Path, headers: &HeaderMap, policy: &'static str) -> Response {
     let length = match file.metadata() {
         Ok(m) if m.is_file() => m.len(),
         _ => return StatusCode::BAD_REQUEST.into_response(),
@@ -252,7 +344,7 @@ async fn explorer_raw(
     } else {
         StatusCode::OK
     };
-    let (_, mime) = crate::workspace_files::kind(&canonical);
+    let (_, mime) = crate::workspace_files::kind(canonical);
     let h = response.headers_mut();
     h.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
     h.insert(
@@ -269,8 +361,7 @@ async fn explorer_raw(
         HeaderValue::from_static("nosniff"),
     );
     h.insert("referrer-policy", HeaderValue::from_static("no-referrer"));
-    // Static workspace documents cannot run scripts, navigate the parent, submit forms, or make network API calls.
-    h.insert("content-security-policy",HeaderValue::from_static("sandbox allow-same-origin; default-src 'none'; script-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; font-src 'self' data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'"));
+    h.insert("content-security-policy", HeaderValue::from_static(policy));
     if let Some((s, e)) = range {
         h.insert(
             header::CONTENT_RANGE,

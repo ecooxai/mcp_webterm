@@ -25,7 +25,8 @@ test('gesture expires after activation',()=>{click(0);click(100);click(900);asse
 test('mobile click events with detail one are counted',()=>{click(0,'a',1);click(100,'a',1);assert.equal(activations.length,1);});
 const activateStart = source.indexOf('  function activateWorkspace(');
 const activateEnd = source.indexOf('  function rememberTerminal(', activateStart);
-const pending = { state: { workspaces: [{id:'pending',terminals:[]}], expanded:new Set(), lastTerminalByWorkspace:{} }, renders:0 };
+const pending = { state: { workspaces: [{id:'pending',terminals:[]}], expanded:new Set(), lastTerminalByWorkspace:{} }, renders:0, filesShown:[] };
+pending.window = { WebTermExplorer: { showFiles: id => pending.filesShown.push(id) } };
 pending.enterWorkspace = id => { pending.state.activeWorkspaceId = id; };
 pending.selectTerminal = () => { throw new Error('unexpected terminal selection'); };
 pending.renderNavigation = () => pending.renders++;
@@ -34,5 +35,6 @@ vm.runInContext(source.slice(activateStart, activateEnd) + '\nactivateWorkspace(
 assert.equal(pending.state.activeWorkspaceId, 'pending');
 assert.ok(pending.state.expanded.has('pending'));
 assert.equal(pending.renders, 1);
+assert.deepEqual(pending.filesShown, ['pending']);
 cases.push('activation renders immediately while terminal startup remains pending');
 console.log(JSON.stringify({passed:cases.length,failed:0,cases},null,2));

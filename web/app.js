@@ -20,6 +20,7 @@
   const elements = {};
   const state = {
     recentWorkspaces: readRecentWorkspaces(),
+    tabOrder: (() => { try { return JSON.parse(localStorage.getItem("webterm.tabOrder") || "{}") || {}; } catch { return {}; } })(),
     lastTerminalByWorkspace: (() => { try { return JSON.parse(localStorage.getItem("webterm.lastTerminalByWorkspace") || "{}") || {}; } catch { return {}; } })(),
     csrf: "",
     authenticated: false,
@@ -28,6 +29,7 @@
     terminals: new Map(),
     expanded: new Set(),
     workspaceClick: null,
+    picker: null,
     sessions: new Map(),
     activeId: null,
     activeWorkspaceId: null,
@@ -58,7 +60,7 @@
     const ids = [
       "login-view", "login-form", "password", "password-toggle", "login-error", "login-submit", "login-status",
       "app-view", "drawer-open", "drawer-scrim", "sidebar", "active-workspace", "active-terminal", "active-backend",
-      "connection-chip", "connection-label", "logout-button", "workspace-create", "workspace-select", "workspace-list",
+      "connection-chip", "connection-label", "logout-button", "workspace-create", "workspace-select", "workspace-options", "workspace-list",
       "nav-empty", "refresh-button", "refresh-status", "terminal-panel", "terminal-empty",
       "empty-open-drawer", "terminal-tabbar", "terminal-tabs", "terminal-tab-items", "terminal-overflow", "terminal-add-tab", "terminal-mount", "new-output-button", "terminal-announcer", "accessory-bar",
       "status-bar", "system-metrics", "cpu-metric", "memory-metric", "metrics-freshness",
@@ -83,13 +85,24 @@
     elements.emptyOpenDrawer.addEventListener("click", openNavigation);
     elements.refreshButton.addEventListener("click", () => refreshWorkspaces(true));
     elements.workspaceCreate.addEventListener("click", (event) => openDialog("workspace-create", null, event.currentTarget));
-    elements.workspaceSelect.addEventListener("change", () => activateWorkspace(elements.workspaceSelect.value));
+    elements.workspaceSelect.addEventListener("focus", openWorkspacePicker);
+    elements.workspaceSelect.addEventListener("click", openWorkspacePicker);
+    elements.workspaceSelect.addEventListener("input", searchWorkspaces);
+    elements.workspaceSelect.addEventListener("keydown", handleWorkspacePickerKey);
+    elements.workspaceSelect.addEventListener("blur", closeWorkspacePicker);
+    // Pressing an option must not blur the input before the click arrives.
+    elements.workspaceOptions.addEventListener("mousedown", (event) => event.preventDefault());
+    elements.workspaceOptions.addEventListener("click", (event) => {
+      const option = event.target.closest(".workspace-option");
+      if (option) pickWorkspace(option.dataset.id);
+    });
     elements.workspaceList.addEventListener("click", handleNavigationClick);
     elements.workspaceList.addEventListener("dblclick", handleNavigationDoubleClick);
     elements.terminalTabItems.addEventListener("click", (event) => {
       const tab = event.target.closest("[data-terminal-id]");
       if (tab) selectTerminal(tab.dataset.terminalId);
     });
+    elements.terminalTabItems.addEventListener("dblclick", handleTabMenu);
     elements.terminalOverflow.addEventListener("change", () => {
       const id = elements.terminalOverflow.value;
       if (id) selectTerminal(id);
@@ -138,7 +151,7 @@
   }
 
   async function boot() {
-    if (typeof window.Terminal !== "function" || !window.FitAddon?.FitAddon) {
+    if (typeof window.Terminal !== "function" || !window.WebTermText || !window.FitAddon?.FitAddon) {
       showLogin("Terminal assets could not be loaded. Refresh the page to try again.");
       return;
     }
@@ -189,6 +202,7 @@
 
   // The file-preview worker is not needed for terminals; never hold the UI on it.
   function startFileAuthWorker() {
+    if (!navigator.serviceWorker) return; // Plain HTTP: previews use ticket URLs instead.
     window.WebTermAuth.ensureWorker().catch((error) => {
       if (state.authenticated) showToast(friendlyError(error, "Private file previews are unavailable in this browser."));
     });
@@ -612,37 +626,153 @@
     renderWorkspaceSelect();
     patchKeyedList(
       elements.workspaceList,
-      state.workspaces,
+      sidebarWorkspaces(),
       (workspace) => workspace.id,
       createWorkspaceNode,
       updateWorkspaceNode,
     );
     elements.navEmpty.hidden = state.workspaces.length !== 0;
+    if (state.sidebarLeadId !== state.activeWorkspaceId) {
+      state.sidebarLeadId = state.activeWorkspaceId;
+      elements.workspaceList.scrollTop = 0;
+    }
   }
 
+  // The selected workspace leads the sidebar; the rest keep the server order.
+  function sidebarWorkspaces() {
+    const active = state.workspaces.find((workspace) => workspace.id === state.activeWorkspaceId);
+    if (!active) return state.workspaces;
+    return [active, ...state.workspaces.filter((workspace) => workspace !== active)];
+  }
+
+  // ---- workspace picker: a search input with a popup list ----------------
+
   function renderWorkspaceSelect() {
-    const byId = new Map(state.workspaces.map((workspace) => [workspace.id, workspace]));
-    const recentIds = new Set(state.recentWorkspaces.filter((id) => byId.has(id)));
-    const newest = state.workspaces.filter((workspace) => !recentIds.has(workspace.id))
-      .sort((a, b) => b.createdAt - a.createdAt || Number(b.id) - Number(a.id));
-    for (const workspace of newest.slice(0, RECENT_WORKSPACE_LIMIT - recentIds.size)) {
-      recentIds.add(workspace.id);
+    const input = elements.workspaceSelect;
+    input.disabled = state.workspaces.length === 0;
+    input.placeholder = state.workspaces.length ? "Select a workspace" : "No workspaces";
+    // Polling must not disturb what is being typed.
+    if (state.picker) {
+      if (input.disabled) closeWorkspacePicker();
+      else renderWorkspaceOptions();
+      return;
     }
-    const options = [
-      { id: "", name: state.workspaces.length ? "Select a workspace" : "No workspaces", path: "" },
-      ...Array.from(recentIds, (id) => byId.get(id)),
-      ...state.workspaces.filter((workspace) => !recentIds.has(workspace.id)),
-    ];
-    patchKeyedList(elements.workspaceSelect, options, (workspace) => workspace.id,
-      () => document.createElement("option"), (option, workspace) => {
-        option.value = workspace.id;
-        if (option.textContent !== workspace.name) option.textContent = workspace.name;
-        option.title = workspace.path;
-        option.disabled = option.hidden = !workspace.id;
-      });
     const opened = state.activeId || state.recentWorkspaces.includes(state.activeWorkspaceId);
-    elements.workspaceSelect.value = opened ? state.activeWorkspaceId : "";
-    elements.workspaceSelect.disabled = state.workspaces.length === 0;
+    const active = opened && state.workspaces.find((workspace) => workspace.id === state.activeWorkspaceId);
+    input.value = active ? active.name : "";
+    input.title = active ? active.path : "";
+  }
+
+  // Recently opened first, then newest, then the server order.
+  function pickerWorkspaces() {
+    const byId = new Map(state.workspaces.map((workspace) => [workspace.id, workspace]));
+    const leading = new Set(state.recentWorkspaces.filter((id) => byId.has(id)));
+    const newest = state.workspaces.filter((workspace) => !leading.has(workspace.id))
+      .sort((a, b) => b.createdAt - a.createdAt || Number(b.id) - Number(a.id));
+    for (const workspace of newest.slice(0, RECENT_WORKSPACE_LIMIT - leading.size)) leading.add(workspace.id);
+    return [
+      ...Array.from(leading, (id) => byId.get(id)),
+      ...state.workspaces.filter((workspace) => !leading.has(workspace.id)),
+    ];
+  }
+
+  // Name matches rank before matches elsewhere in the path; -1 is no match.
+  function workspaceMatchScore(query, workspace) {
+    const folder = workspace.path.replace(/\/+$/, "").split("/").pop() || "/";
+    const scores = [fuzzyFolderScore(query, workspace.name), fuzzyFolderScore(query, folder)].filter((score) => score >= 0);
+    if (workspace.path.toLowerCase().includes(query.toLowerCase())) scores.push(2.5);
+    return scores.length ? Math.min(...scores) : -1;
+  }
+
+  function openWorkspacePicker() {
+    if (state.picker || elements.workspaceSelect.disabled) return;
+    state.picker = { query: "", highlighted: null };
+    elements.workspaceSelect.setAttribute("aria-expanded", "true");
+    elements.workspaceSelect.select();
+    elements.workspaceOptions.hidden = false;
+    renderWorkspaceOptions();
+    elements.workspaceOptions.scrollTop = 0;
+  }
+
+  function closeWorkspacePicker() {
+    if (!state.picker) return;
+    state.picker = null;
+    elements.workspaceOptions.hidden = true;
+    elements.workspaceSelect.setAttribute("aria-expanded", "false");
+    elements.workspaceSelect.removeAttribute("aria-activedescendant");
+    renderWorkspaceSelect();
+  }
+
+  // Matches come first; the other workspaces stay reachable below them.
+  function renderWorkspaceOptions() {
+    const { query } = state.picker;
+    const ranked = pickerWorkspaces().map((workspace, index) => ({
+      workspace, index, score: query ? workspaceMatchScore(query, workspace) : 0,
+    }));
+    const matches = ranked.filter((item) => item.score >= 0)
+      .sort((left, right) => left.score - right.score || left.index - right.index);
+    const items = [...matches, ...ranked.filter((item) => item.score < 0)];
+    if (!items.some((item) => item.workspace.id === state.picker.highlighted)) {
+      state.picker.highlighted = query && matches.length ? matches[0].workspace.id : null;
+    }
+    patchKeyedList(elements.workspaceOptions, items, (item) => item.workspace.id, (item) => {
+      const option = make("div", "workspace-option");
+      option.id = `workspace-option-${safeClass(item.workspace.id)}`;
+      option.setAttribute("role", "option");
+      option.append(make("span", "workspace-option-name"), make("span", "workspace-option-path"));
+      return option;
+    }, (option, { workspace, score }) => {
+      const highlighted = state.picker.highlighted === workspace.id;
+      option.dataset.id = workspace.id;
+      option.title = workspace.path;
+      option.classList.toggle("is-other", score < 0);
+      option.classList.toggle("is-highlighted", highlighted);
+      option.classList.toggle("is-current", workspace.id === state.activeWorkspaceId);
+      option.setAttribute("aria-selected", String(highlighted));
+      option.children[0].textContent = workspace.name;
+      option.children[1].textContent = workspace.path;
+      if (highlighted) elements.workspaceSelect.setAttribute("aria-activedescendant", option.id);
+    });
+    if (!state.picker.highlighted) elements.workspaceSelect.removeAttribute("aria-activedescendant");
+  }
+
+  function searchWorkspaces() {
+    openWorkspacePicker();
+    if (!state.picker) return;
+    state.picker.query = elements.workspaceSelect.value.trim();
+    state.picker.highlighted = null;
+    renderWorkspaceOptions();
+    elements.workspaceOptions.scrollTop = 0;
+  }
+
+  function handleWorkspacePickerKey(event) {
+    if (event.isComposing) return;
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      openWorkspacePicker();
+      const ids = Array.from(elements.workspaceOptions.children, (option) => option.dataset.id);
+      if (!state.picker || !ids.length) return;
+      const step = event.key === "ArrowDown" ? 1 : -1;
+      const index = ids.indexOf(state.picker.highlighted);
+      state.picker.highlighted = ids[index < 0 ? (step > 0 ? 0 : ids.length - 1) : (index + step + ids.length) % ids.length];
+      renderWorkspaceOptions();
+      elements.workspaceOptions.querySelector(".is-highlighted")?.scrollIntoView({ block: "nearest" });
+    } else if (event.key === "Enter") {
+      event.preventDefault();
+      if (state.picker?.highlighted) pickWorkspace(state.picker.highlighted);
+      else if (state.picker?.query) showToast("No matching workspace. Use + to add a folder.");
+    } else if (event.key === "Escape" && state.picker) {
+      event.preventDefault();
+      event.stopPropagation();
+      closeWorkspacePicker();
+    }
+  }
+
+  function pickWorkspace(id) {
+    closeWorkspacePicker();
+    elements.workspaceSelect.blur();
+    // Keep the drawer open on phones so the workspace's folder stays in view.
+    activateWorkspace(id, { keepDrawer: true });
   }
 
   function tabWorkspace() {
@@ -674,7 +804,6 @@
     const visible = terminals.slice(0, count);
     const active = terminals.find((terminal) => terminal.id === state.activeId);
     if (visible.length && active && !visible.includes(active)) {
-      // A hidden running terminal can only replace another running terminal.
       visible[visible.length - 1] = active;
     }
     const shown = new Set(visible.map((terminal) => terminal.id));
@@ -751,14 +880,39 @@
     }
   }
 
+  // The server lists terminals by creation time; tabs moved by hand come first.
   function orderedTerminals(terminals) {
-    return terminals
-      .map((terminal, index) => ({ terminal, index }))
-      .sort((left, right) => {
-        const statusOrder = Number(left.terminal.status !== "running") - Number(right.terminal.status !== "running");
-        return statusOrder || left.index - right.index;
-      })
-      .map((item) => item.terminal);
+    const order = state.tabOrder[terminals[0]?.workspaceId] || [];
+    const rank = (terminal) => {
+      const index = order.indexOf(terminal.id);
+      return index < 0 ? order.length : index;
+    };
+    return [...terminals].sort((left, right) => rank(left) - rank(right));
+  }
+
+  function handleTabMenu(event) {
+    const tab = event.target.closest("[data-terminal-id]");
+    const id = tab?.dataset.terminalId;
+    if (!id) return;
+    const previous = tab.previousElementSibling?.dataset.terminalId;
+    window.WebTermTools.showMenu(event, [
+      { label: "Rename…", hidden: !can("terminal", "rename"), run: () => openDialog("terminal-rename", id, tab) },
+      { label: "Move left", hidden: !previous, run: () => moveTabBefore(id, previous) },
+      { label: "Close…", danger: true, hidden: !can("terminal", "delete"), run: () => openDialog("terminal-delete", id, tab) },
+    ]);
+  }
+
+  function moveTabBefore(id, previous) {
+    const terminal = state.terminals.get(id);
+    if (!terminal) return;
+    const ids = orderedTerminals(terminal.workspace.terminals).map((item) => item.id).filter((item) => item !== id);
+    const position = ids.indexOf(previous);
+    if (position < 0) return;
+    ids.splice(position, 0, id);
+    state.tabOrder[terminal.workspaceId] = ids;
+    try { localStorage.setItem("webterm.tabOrder", JSON.stringify(state.tabOrder)); } catch {}
+    renderNavigation();
+    renderTerminalTabs();
   }
 
   function createWorkspaceNode(workspace, key) {
@@ -946,14 +1100,16 @@
     activateWorkspace(id);
   }
 
-  function activateWorkspace(id) {
+  function activateWorkspace(id, options = {}) {
     const workspace = state.workspaces.find((item) => item.id === String(id));
     if (!workspace) return;
+    // Opening a workspace shows its folder contents below it.
     state.expanded.add(workspace.id);
+    window.WebTermExplorer.showFiles(workspace.id);
     const lastId = state.lastTerminalByWorkspace[workspace.id];
     const last = workspace.terminals.find((terminal) => terminal.id === lastId);
-    if (last) selectTerminal(last.id);
-    else enterWorkspace(workspace.id, true);
+    if (last) selectTerminal(last.id, options);
+    else enterWorkspace(workspace.id, true, options);
     // Reflect activation immediately even while a terminal is being created.
     renderNavigation();
   }
@@ -964,15 +1120,16 @@
     try { localStorage.setItem("webterm.lastTerminalByWorkspace", JSON.stringify(state.lastTerminalByWorkspace)); } catch {}
   }
 
-  function enterWorkspace(id, retry) {
+  function enterWorkspace(id, retry, options = {}) {
     const workspace = state.workspaces.find((item) => item.id === String(id));
     if (!workspace) return;
     state.activeWorkspaceId = workspace.id;
     rememberWorkspace(workspace.id);
     saveActiveView(workspace.id, null);
+    renderNavigation();
     const running = workspace.terminals.find((terminal) => terminal.status === "running");
     if (running) {
-      selectTerminal(running.id);
+      selectTerminal(running.id, options);
       return;
     }
     if (state.activeId) deactivateTerminal();
@@ -980,10 +1137,10 @@
       renderTerminalTabs();
       updateActiveContext();
     }
-    ensureWorkspaceTerminal(workspace.id, retry);
+    ensureWorkspaceTerminal(workspace.id, retry, options);
   }
 
-  async function ensureWorkspaceTerminal(workspaceId, retry) {
+  async function ensureWorkspaceTerminal(workspaceId, retry, options = {}) {
     const id = String(workspaceId);
     if (state.ensureInFlight.has(id) || (!retry && state.ensureAttempted.has(id))) return;
     state.ensureInFlight.add(id);
@@ -995,10 +1152,10 @@
       });
       await refreshWorkspaces(false);
       const terminalId = body?.terminal?.id;
-      if (terminalId !== undefined && state.activeWorkspaceId === id) selectTerminal(String(terminalId));
+      if (terminalId !== undefined && state.activeWorkspaceId === id) selectTerminal(String(terminalId), options);
     } catch (error) {
       if (error.status !== 401) {
-        showToast(`${friendlyError(error, "Unable to start term1.")} Select the workspace to retry.`);
+        showToast(`${friendlyError(error, "Unable to start a terminal.")} Select the workspace to retry.`);
       }
     } finally {
       state.ensureInFlight.delete(id);
@@ -1030,7 +1187,7 @@
     }
   }
 
-  function selectTerminal(id) {
+  function selectTerminal(id, { keepDrawer = false } = {}) {
     const terminal = state.terminals.get(String(id));
     if (!terminal) return;
 
@@ -1046,6 +1203,7 @@
     if (!session) session = createTerminalSession(terminal);
     for (const item of state.sessions.values()) item.surface.hidden = item !== session;
     session.surface.hidden = false;
+    session.view.refresh();
 
     if (isAtBottom(session)) session.unread = false;
     renderNavigation();
@@ -1053,7 +1211,8 @@
     updateActiveContext();
     updateNewOutputButton();
     updateMouseModeButton();
-    closeMobileDrawer();
+    const drawerStays = keepDrawer && mobileNavigation();
+    if (!drawerStays) closeMobileDrawer();
     if (terminal.status !== "running") {
       markSessionStopped(session);
     } else if (state.capabilities.terminal_websocket !== false) {
@@ -1065,7 +1224,7 @@
     }
     requestAnimationFrame(() => {
       fitSession(session);
-      focusTerminal(session);
+      if (!drawerStays) focusTerminal(session);
     });
   }
 
@@ -1146,7 +1305,7 @@
     const fitAddon = new window.FitAddon.FitAddon();
     term.loadAddon(fitAddon);
     // Forward mouse reports to apps (vim, less, Claude CLI) by default, like a standard
-    // terminal. Shift+drag still selects locally; ◉ turns reporting off for this tab.
+    // terminal. Dragging always selects text; ◉ turns reporting off for this tab.
     const mouseControl = { appMode: true, replaying: false, requested: new Set() };
     term.parser.registerCsiHandler(
       { prefix: "?", final: "h" },
@@ -1189,23 +1348,30 @@
       connection: "idle",
       generation: 0,
       stoppedOverlay,
-      touchCleanup: null,
+      view: null,
       mouseControl,
     };
     state.sessions.set(terminal.id, session);
 
     term.onData((data) => sendTerminalInput(session, applyStickyControl(data)));
     term.onResize(({ cols, rows }) => {
-      session.renderRevision = (session.renderRevision || 0) + 1;
       if (!session.applyingServerResize) sendTerminalResize(session, cols, rows);
-    });
-    term.onScroll(() => {
-      if (isAtBottom(session) && state.activeId === session.id) session.unread = false;
-      updateTerminalUnread(session);
     });
     term.attachCustomKeyEventHandler((event) => handleTerminalShortcut(event, session));
     term.attachCustomWheelEventHandler((event) => handleTerminalWheel(event, session));
-    session.touchCleanup = installTouchSelection(session);
+    surface.addEventListener("paste", (event) => handlePaste(event, session), true);
+    // The visible terminal: plain, selectable page text drawn from xterm's buffer.
+    session.view = window.WebTermText.attach(session, {
+      toast: showToast,
+      focus: () => focusTerminal(session),
+      remoteScroll: () => session.terminal.backend === "legacy-tmux" && session.terminal.status === "running",
+      onResume: () => { if (state.activeId === session.id) fitSession(session); },
+      onScroll: () => {
+        if (!session.unread || state.activeId !== session.id || !isAtBottom(session)) return;
+        session.unread = false;
+        updateTerminalUnread(session);
+      },
+    });
     session.linkCleanup = window.WebTermLinks.attach(session);
     return session;
   }
@@ -1247,130 +1413,8 @@
     const enabled = Boolean(session?.mouseControl.appMode);
     elements.mouseModeKey.setAttribute("aria-pressed", String(enabled));
     elements.mouseModeKey.title = enabled
-      ? "Mouse reports go to the app · click to select text locally (or Shift+drag)"
-      : "Local text selection · click to send mouse to the app";
-  }
-
-  function installTouchSelection(session) {
-    const screen = session.surface.querySelector(".xterm-screen");
-    if (!screen || !window.PointerEvent) return null;
-    let timer = 0;
-    let selecting = false;
-    let start = null;
-    let origin = null;
-    let restoreAppMode = false;
-
-    const toolbar = make("div", "touch-selection-toolbar");
-    toolbar.hidden = true;
-    toolbar.setAttribute("role", "toolbar");
-    toolbar.setAttribute("aria-label", "Text selection actions");
-    const copy = make("button", "touch-selection-action", "Copy");
-    copy.type = "button";
-    const clear = make("button", "touch-selection-action", "Clear");
-    clear.type = "button";
-    toolbar.append(copy, clear);
-    session.surface.append(toolbar);
-
-    const stopTimer = () => { clearTimeout(timer); timer = 0; };
-    const hideToolbar = () => {
-      toolbar.hidden = true;
-      session.surface.classList.remove("touch-selection-active");
-    };
-    const showToolbar = (event) => {
-      const rect = session.surface.getBoundingClientRect();
-      const x = Math.max(70, Math.min(rect.width - 70, event.clientX - rect.left));
-      const y = Math.max(62, Math.min(rect.height - 16, event.clientY - rect.top - 14));
-      toolbar.style.left = x + "px";
-      toolbar.style.top = y + "px";
-      toolbar.hidden = false;
-      session.surface.classList.add("touch-selection-active");
-    };
-    const restoreMouseMode = () => {
-      if (!restoreAppMode) return;
-      restoreAppMode = false;
-      window.setTimeout(() => setApplicationMouseMode(session, true, false), 0);
-    };
-    const pointerDown = (event) => {
-      if (event.pointerType !== "touch" || event.isPrimary === false || toolbar.contains(event.target)) return;
-      stopTimer();
-      selecting = false;
-      restoreMouseMode();
-      if (session.term.hasSelection()) session.term.clearSelection();
-      hideToolbar();
-      start = terminalCellFromPointer(session, event);
-      origin = { x: event.clientX, y: event.clientY };
-      timer = window.setTimeout(() => {
-        if (!start) return;
-        selecting = true;
-        restoreAppMode = session.mouseControl.appMode;
-        if (restoreAppMode) setApplicationMouseMode(session, false, false);
-        session.term.select(start.column, start.row, 1);
-        showToolbar(event);
-        screen.setPointerCapture?.(event.pointerId);
-      }, 350);
-    };
-    const pointerMove = (event) => {
-      if (event.pointerType !== "touch" || !start) return;
-      if (!selecting) {
-        if (origin && Math.hypot(event.clientX - origin.x, event.clientY - origin.y) > 9) {
-          stopTimer(); start = null;
-        }
-        return;
-      }
-      event.preventDefault();
-      event.stopPropagation();
-      const end = terminalCellFromPointer(session, event);
-      if (!end) return;
-      const startOffset = start.row * session.term.cols + start.column;
-      const endOffset = end.row * session.term.cols + end.column;
-      const first = Math.min(startOffset, endOffset);
-      const last = Math.max(startOffset, endOffset);
-      session.term.select(first % session.term.cols, Math.floor(first / session.term.cols), last - first + 1);
-      showToolbar(event);
-    };
-    const pointerUp = (event) => {
-      if (event.pointerType !== "touch") return;
-      const wasSelecting = selecting;
-      stopTimer();
-      if (wasSelecting) {
-        event.preventDefault();
-        event.stopPropagation();
-        showToolbar(event);
-      }
-      selecting = false; start = null; origin = null; restoreMouseMode();
-    };
-    const selectionChange = session.term.onSelectionChange(() => {
-      if (!session.term.hasSelection() && !selecting) hideToolbar();
-    });
-    copy.addEventListener("pointerdown", (event) => event.stopPropagation());
-    clear.addEventListener("pointerdown", (event) => event.stopPropagation());
-    copy.addEventListener("click", async (event) => {
-      event.preventDefault(); event.stopPropagation(); await copySelection(session);
-    });
-    clear.addEventListener("click", (event) => {
-      event.preventDefault(); event.stopPropagation(); session.term.clearSelection(); hideToolbar();
-    });
-    screen.addEventListener("pointerdown", pointerDown, true);
-    screen.addEventListener("pointermove", pointerMove, { passive: false, capture: true });
-    screen.addEventListener("pointerup", pointerUp, true);
-    screen.addEventListener("pointercancel", pointerUp, true);
-    return () => {
-      stopTimer(); restoreMouseMode(); selectionChange.dispose(); toolbar.remove();
-      screen.removeEventListener("pointerdown", pointerDown, true);
-      screen.removeEventListener("pointermove", pointerMove, true);
-      screen.removeEventListener("pointerup", pointerUp, true);
-      screen.removeEventListener("pointercancel", pointerUp, true);
-    };
-  }
-
-  function terminalCellFromPointer(session, event) {
-    const screen = session.surface.querySelector(".xterm-screen");
-    if (!screen) return null;
-    const rect = screen.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return null;
-    const column = Math.max(0, Math.min(session.term.cols - 1, Math.floor((event.clientX - rect.left) / rect.width * session.term.cols)));
-    const viewportRow = Math.max(0, Math.min(session.term.rows - 1, Math.floor((event.clientY - rect.top) / rect.height * session.term.rows)));
-    return { column, row: session.term.buffer.active.viewportY + viewportRow };
+      ? "Clicks and wheel go to the app · dragging always selects text"
+      : "Clicks and wheel stay in the browser · click to send them to the app";
   }
 
   async function connectSession(session) {
@@ -1549,7 +1593,6 @@
   }
 
   function enqueueSnapshot(session, data) {
-    session.renderRevision = (session.renderRevision || 0) + 1;
     cancelAnimationFrame(session.outputFrame);
     session.outputFrame = 0;
     session.outputParts.length = 0;
@@ -1569,6 +1612,7 @@
     session.renderBusy = true;
     if (operation.kind === "snapshot") {
       session.term.reset();
+      session.view.reset();
       session.mouseControl.requested.clear();
       session.unread = false;
       const finishSnapshot = () => {
@@ -1580,7 +1624,8 @@
         if (firstNativeSnapshot && state.activeId === session.id) {
           requestAnimationFrame(() => {
             fitSession(session);
-            focusTerminal(session);
+            // Do not take the keyboard from the drawer or the workspace search.
+            if (!elements.appView.classList.contains("drawer-open") && !state.picker) focusTerminal(session);
           });
         }
         pumpRenderQueue(session);
@@ -1590,24 +1635,16 @@
       return;
     }
 
-    const buffer = session.term.buffer.active;
-    const wasAtBottom = buffer.viewportY >= buffer.baseY;
-    const anchorLine = buffer.viewportY;
-    const renderRevision = session.renderRevision || 0;
+    // The text view keeps its own scroll position; xterm always stays at the end.
     const inactive = state.activeId !== session.id;
 
     session.term.write(operation.data, () => {
       if (session.disposed) return;
-      const current = session.term.buffer.active;
-      // A resize/snapshot can replace the buffer while xterm parses a queued
-      // write. Only restore a valid anchor from the same render generation.
-      if (!wasAtBottom && renderRevision === (session.renderRevision || 0)
-          && current.type === "normal" && Number.isFinite(anchorLine) && Number.isFinite(current.baseY)) {
-        session.term.scrollToLine(Math.max(0, Math.floor(Math.min(anchorLine, current.baseY))));
+      const unread = inactive || !isAtBottom(session);
+      if (session.unread !== unread) {
+        session.unread = unread;
+        updateTerminalUnread(session);
       }
-      if (!wasAtBottom || inactive) session.unread = true;
-      else if (isAtBottom(session)) session.unread = false;
-      updateTerminalUnread(session);
       session.renderBusy = false;
       pumpRenderQueue(session);
     });
@@ -1652,6 +1689,8 @@
 
   function fitSession(session) {
     if (session.surface.hidden || !session.surface.isConnected) return;
+    // Resizing redraws the screen; wait until the selection is done.
+    if (session.view.isSelecting()) return;
     try {
       if (session.terminal.backend === "native-pty") {
         const size = session.fitAddon.proposeDimensions();
@@ -1668,6 +1707,8 @@
   }
 
   function focusTerminal(session) {
+    // Focusing the input would drop the text selection.
+    if (session.view.hasSelection()) return;
     const textarea = session.surface.querySelector(".xterm-helper-textarea");
     if (textarea) textarea.focus({ preventScroll: true });
     else session.term.focus();
@@ -1676,16 +1717,23 @@
   function handleTerminalShortcut(event, session) {
     if (event.type !== "keydown") return true;
     const key = event.key.toLowerCase();
-    const copyShortcut = (event.ctrlKey && event.shiftKey && key === "c") || (event.metaKey && key === "c") || (event.ctrlKey && key === "c" && session.term.hasSelection());
-    const pasteShortcut = (event.ctrlKey && event.shiftKey && key === "v") || (event.metaKey && key === "v");
+    const copyShortcut = (event.ctrlKey && event.shiftKey && key === "c") || (event.metaKey && key === "c") || (event.ctrlKey && key === "c" && session.view.hasSelection());
+    const pasteShortcut = (event.ctrlKey || event.metaKey) && !event.altKey && key === "v";
     if (copyShortcut) {
       copySelection(session);
       return false;
     }
-    if (pasteShortcut) {
-      pasteClipboard(session);
+    // Returning false makes xterm skip the key without preventDefault, so the
+    // browser fires its native paste event, which xterm turns into one paste.
+    // Reading the clipboard here as well used to paste everything twice.
+    // sendClipboard() sees that event first.
+    if (pasteShortcut) return false;
+    if (event.shiftKey && (key === "pageup" || key === "pagedown") && session.term.buffer.active.type === "normal") {
+      event.preventDefault();
+      session.view.scrollPages(key === "pageup" ? -1 : 1);
       return false;
     }
+    if (!["shift", "control", "alt", "meta", "capslock"].includes(key)) session.view.scrollToBottom();
     return true;
   }
 
@@ -1717,24 +1765,55 @@
   }
 
   async function copySelection(session) {
-    const selected = session.term.getSelection();
-    if (!selected) return;
-    try {
-      await navigator.clipboard.writeText(selected);
-      showToast("Selection copied.");
-    } catch (_) {
-      showToast("Clipboard access was denied.");
+    if (!session.view.hasSelection()) showToast("Select terminal text to copy.");
+    else await session.view.copy();
+  }
+
+  // Text is pasted as usual and also copied to the server's clipboard. An image
+  // cannot be typed: it goes to the server's clipboard, then the app gets a
+  // Ctrl+V, which makes Claude Code, Codex and similar apps read it from there.
+  function sendClipboard(session, text, image) {
+    if (text || !image) {
+      if (text) copyToServer(new Blob([text], { type: "text/plain" })).catch(() => {});
+      return false;
     }
+    showToast("Sending image…");
+    copyToServer(image).then(() => {
+      sendTerminalInput(session, "\x16");
+      showToast("Image sent to the server clipboard.");
+    }).catch((error) => showToast(`Image was not pasted: ${error.message}`));
+    return true;
+  }
+
+  function copyToServer(blob) {
+    return apiFetch("/clipboard", { method: "POST", headers: { "Content-Type": blob.type }, body: blob });
+  }
+
+  function handlePaste(event, session) {
+    const data = event.clipboardData;
+    if (!data) return;
+    const image = Array.from(data.files).find((file) => file.type.startsWith("image/"));
+    if (!sendClipboard(session, data.getData("text/plain"), image)) return;
+    event.preventDefault();
+    event.stopImmediatePropagation();
   }
 
   async function pasteClipboard(session = state.sessions.get(state.activeId)) {
     if (!session) return;
     try {
-      const text = await navigator.clipboard.readText();
-      if (text) session.term.paste(text);
+      let text = "";
+      let image = null;
+      for (const item of await navigator.clipboard.read()) {
+        if (!text && item.types.includes("text/plain")) text = await (await item.getType("text/plain")).text();
+        const type = item.types.find((value) => value.startsWith("image/"));
+        if (!image && type) image = await item.getType(type);
+      }
+      session.view.clearSelection();
+      if (!sendClipboard(session, text, image) && text) session.term.paste(text);
       focusTerminal(session);
     } catch (_) {
-      showToast("Allow clipboard access to paste.");
+      showToast(window.isSecureContext ? "Allow clipboard access to paste."
+        : "This button needs HTTPS. Use Ctrl+V or the browser's Paste instead.");
       focusTerminal(session);
     }
   }
@@ -1767,6 +1846,7 @@
       return;
     }
     const key = TERMINAL_KEYS[button.dataset.terminalKey];
+    session.view.clearSelection();
     if (key) sendTerminalInput(session, applyStickyControl(key));
     focusTerminal(session);
   }
@@ -1792,14 +1872,14 @@
   }
 
   function isAtBottom(session) {
-    const buffer = session.term.buffer.active;
-    return buffer.viewportY >= buffer.baseY;
+    return session.view.isAtBottom();
   }
 
   function followLatestOutput() {
     const session = state.sessions.get(state.activeId);
     if (!session) return;
-    session.term.scrollToBottom();
+    session.view.clearSelection();
+    session.view.scrollToBottom();
     session.unread = false;
     updateTerminalUnread(session);
     focusTerminal(session);
@@ -1926,8 +2006,8 @@
       "workspace-create": {
         subject: "Workspace",
         title: "Add workspace",
-        copy: "Choose an allowed folder on this server, then give it a workspace name.",
-        submit: "Add workspace",
+        copy: "",
+        submit: "OK",
         fields: [],
       },
       "workspace-rename": {
@@ -1966,25 +2046,34 @@
 
     state.dialog = { kind, id: String(id ?? ""), workspace, terminal, config };
     if (kind === "workspace-create") {
-      state.dialog.picker = { current: "", currentName: "", selected: "", request: 0, nameDirty: false };
+      state.dialog.picker = { current: "", currentName: "", selected: "", request: 0, listing: null };
     }
     state.dialogTrigger = trigger || document.activeElement;
     elements.dialogEyebrow.textContent = config.subject;
     elements.dialogTitle.textContent = config.title;
+    elements.dialogTitle.classList.toggle("sr-only", kind === "workspace-create");
+    elements.dialogEyebrow.hidden = kind === "workspace-create";
+    placeDialogActions(kind === "workspace-create");
+    document.getElementById("folder-search")?.remove();
     elements.dialogCopy.textContent = config.copy;
+    elements.dialogCopy.hidden = !config.copy;
     elements.dialogSubmit.textContent = config.submit;
     elements.dialogSubmit.disabled = false;
     elements.dialogSubmit.classList.toggle("is-danger", Boolean(config.danger));
     elements.actionDialog.classList.toggle("is-folder-picker", kind === "workspace-create");
     elements.dialogError.textContent = "";
     elements.dialogFields.replaceChildren(...config.fields.map(createDialogField));
-    if (kind === "workspace-create") elements.dialogFields.replaceChildren(createWorkspacePicker());
+    if (kind === "workspace-create") {
+      elements.dialogFields.replaceChildren(createWorkspacePicker());
+      // The search box takes the title's place in the header.
+      elements.dialogTitle.after(createFolderSearch());
+    }
     elements.actionDialog.showModal();
     if (kind === "workspace-create") {
       elements.dialogSubmit.disabled = true;
-      loadPickerFolder(null, true);
+      loadPickerFolder(null);
     }
-    requestAnimationFrame(() => elements.dialogFields.querySelector("input:not([type=hidden])")?.focus({ preventScroll: true }) || elements.dialogSubmit.focus({ preventScroll: true }));
+    requestAnimationFrame(() => (document.getElementById("folder-search") || elements.dialogFields.querySelector("input:not([type=hidden])"))?.focus({ preventScroll: true }) || elements.dialogSubmit.focus({ preventScroll: true }));
   }
 
   function field(name, label, placeholder = "", value = "") {
@@ -2011,25 +2100,15 @@
     const picker = make("section", "folder-picker");
     picker.id = "folder-picker";
 
-    const selected = make("div", "folder-selected-card");
-    const selectedLabel = make("span", "folder-card-label", "Selected folder");
-    const selectedPath = make("code", "folder-card-path", "Loading…");
+    // The open folder is the selection; its name becomes the workspace name
+    // (workspaces can be renamed later from the sidebar).
+    const selectedPath = make("code", "folder-current-path", "Loading…");
     selectedPath.id = "folder-selected";
-    selectedPath.title = "Selected folder";
-    selected.append(selectedLabel, selectedPath);
 
-    const nameField = make("div", "dialog-field");
-    const nameLabel = make("label", "", "Workspace name");
-    nameLabel.htmlFor = "dialog-name";
     const nameInput = document.createElement("input");
-    nameInput.id = "dialog-name";
+    nameInput.type = "hidden";
     nameInput.name = "name";
-    nameInput.required = true;
-    nameInput.autocomplete = "off";
-    nameInput.addEventListener("input", () => {
-      if (state.dialog?.picker) state.dialog.picker.nameDirty = true;
-    });
-    nameField.append(nameLabel, nameInput);
+    nameInput.id = "dialog-name";
 
     const pathInput = document.createElement("input");
     pathInput.type = "hidden";
@@ -2037,39 +2116,104 @@
     pathInput.id = "folder-path";
 
     const browser = make("div", "folder-browser");
-    const browserHeader = make("div", "folder-browser-header");
-    const currentWrap = make("div", "folder-current-wrap");
-    const currentLabel = make("span", "folder-card-label", "Browsing");
-    const currentPath = make("code", "folder-current", "Loading folders…");
-    currentPath.id = "folder-current";
-    currentWrap.append(currentLabel, currentPath);
-    const selectButton = make("button", "folder-select-current", "Use this folder");
-    selectButton.id = "folder-select-current";
-    selectButton.type = "button";
-    selectButton.disabled = true;
-    selectButton.addEventListener("click", selectCurrentPickerFolder);
-    browserHeader.append(currentWrap, selectButton);
-
     const list = make("div", "folder-list");
     list.id = "folder-list";
     list.setAttribute("role", "list");
     list.setAttribute("aria-label", "Folders");
     list.addEventListener("click", handleFolderClick);
     list.addEventListener("keydown", handleFolderKeys);
-    browser.append(browserHeader, list);
-    picker.append(selected, nameField, pathInput, browser);
+    browser.append(list);
+    picker.append(selectedPath, nameInput, pathInput, browser);
     return picker;
   }
 
-  async function loadPickerFolder(path, initial = false) {
+  // The folder picker keeps Cancel / OK in its header, beside the search box,
+  // in place of the close button; other dialogs keep them at the bottom.
+  function placeDialogActions(inHeader) {
+    const actions = elements.dialogCancel.parentElement;
+    const header = elements.dialogClose.parentElement;
+    elements.dialogClose.hidden = inHeader;
+    actions.classList.toggle("is-in-header", inHeader);
+    if (inHeader) header.insertBefore(actions, elements.dialogClose);
+    else if (actions.parentElement === header) elements.dialogError.after(actions);
+  }
+
+  function createFolderSearch() {
+    const input = document.createElement("input");
+    input.id = "folder-search";
+    input.className = "folder-search";
+    input.type = "search";
+    input.placeholder = "Search folders";
+    input.autocomplete = "off";
+    input.spellcheck = false;
+    input.setAttribute("aria-label", "Search folders in this folder");
+    input.setAttribute("aria-controls", "folder-list");
+    // Not part of the submitted form.
+    input.setAttribute("form", "folder-search-none");
+    input.addEventListener("input", () => {
+      const listing = state.dialog?.picker?.listing;
+      if (listing) renderPickerListing(listing);
+    });
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        // Enter opens the best match instead of submitting the dialog.
+        event.preventDefault();
+        if (!input.value.trim()) return;
+        const first = document.querySelector("#folder-list .folder-row.is-folder[data-path]");
+        if (first) loadPickerFolder(first.dataset.path);
+      } else if (event.key === "ArrowDown") {
+        event.preventDefault();
+        document.querySelector("#folder-list .folder-row:not(:disabled)")?.focus({ preventScroll: true });
+      }
+    });
+    return input;
+  }
+
+  // Fuzzy folder match that tolerates typos: the query must match some part of
+  // the name with at most 1 wrong, missing or extra letter (2 for 5+ letters),
+  // or appear in order with gaps (e.g. "mwt" finds "mcp_webterm").
+  // Returns a score (lower is better) or -1 for no match.
+  function fuzzyFolderScore(query, name) {
+    const q = query.toLowerCase();
+    const n = name.toLowerCase();
+    if (!q) return 0;
+    if (n === q) return 0;
+    if (n.startsWith(q)) return 1;
+    const at = n.indexOf(q);
+    if (at >= 0) return 2 + at / 100;
+    let from = 0;
+    let subsequence = true;
+    for (const char of q) {
+      from = n.indexOf(char, from) + 1;
+      if (!from) { subsequence = false; break; }
+    }
+    if (subsequence && q.length >= 2) return 3;
+    // Smallest edit distance from the query to any substring of the name.
+    const allowed = q.length >= 5 ? 2 : q.length >= 3 ? 1 : 0;
+    if (!allowed) return -1;
+    let previous = new Array(q.length + 1);
+    for (let i = 0; i <= q.length; i += 1) previous[i] = i;
+    let best = previous[q.length];
+    for (let j = 1; j <= n.length; j += 1) {
+      const current = [0];
+      for (let i = 1; i <= q.length; i += 1) {
+        const cost = q[i - 1] === n[j - 1] ? 0 : 1;
+        current[i] = Math.min(previous[i] + 1, current[i - 1] + 1, previous[i - 1] + cost);
+      }
+      best = Math.min(best, current[q.length]);
+      previous = current;
+    }
+    return best <= allowed ? 4 + best : -1;
+  }
+
+  async function loadPickerFolder(path) {
     const dialog = state.dialog;
     if (!dialog?.picker || dialog.kind !== "workspace-create") return;
     const request = ++dialog.picker.request;
     const list = document.getElementById("folder-list");
-    const selectButton = document.getElementById("folder-select-current");
     list?.setAttribute("aria-busy", "true");
     if (list) list.replaceChildren(make("p", "folder-state", "Loading folders…"));
-    if (selectButton) selectButton.disabled = true;
+    elements.dialogSubmit.disabled = true;
     elements.dialogError.textContent = "";
     try {
       const query = path ? `?path=${encodeURIComponent(path)}` : "";
@@ -2077,35 +2221,49 @@
       if (state.dialog !== dialog || dialog.picker.request !== request) return;
       dialog.picker.current = String(body.current || "");
       dialog.picker.currentName = String(body.selected_name || "workspace");
+      dialog.picker.listing = body;
+      const search = document.getElementById("folder-search");
+      if (search) search.value = "";
       renderPickerListing(body);
-      if (initial) selectCurrentPickerFolder();
+      // Opening a folder selects it: no separate "use this folder" step.
+      selectCurrentPickerFolder();
     } catch (error) {
       if (state.dialog !== dialog || dialog.picker.request !== request) return;
+      if (dialog.picker.selected) elements.dialogSubmit.disabled = false;
       renderPickerError(friendlyError(error, "Unable to browse this folder."));
     }
   }
 
   function renderPickerListing(body) {
-    const current = document.getElementById("folder-current");
     const list = document.getElementById("folder-list");
-    const selectButton = document.getElementById("folder-select-current");
-    if (!current || !list || !selectButton) return;
-    current.textContent = body.current;
-    current.title = body.current;
+    if (!list) return;
     const rows = [];
-    if (body.parent) rows.push(folderRow(body.parent, "Up one folder", "up"));
-    for (const entry of body.entries || []) rows.push(folderRow(entry.path, entry.name, "folder"));
-    if (!rows.length) rows.push(make("p", "folder-state", "No folders inside this location."));
+    // Always offer the way up; it is only disabled at the top of the folders
+    // this server allows (its workspace_roots).
+    rows.push(folderRow(body.parent || "", body.parent ? "Up one folder" : "Up one folder (top allowed folder)", "up"));
+    const query = (document.getElementById("folder-search")?.value || "").trim();
+    let entries = body.entries || [];
+    if (query) {
+      entries = entries
+        .map((entry, index) => ({ entry, index, score: fuzzyFolderScore(query, entry.name) }))
+        .filter((item) => item.score >= 0)
+        .sort((left, right) => left.score - right.score || left.index - right.index)
+        .map((item) => item.entry);
+    }
+    for (const entry of entries) rows.push(folderRow(entry.path, entry.name, "folder"));
+    if (!entries.length) {
+      rows.push(make("p", "folder-state", query ? `No folders match "${query}".` : "No folders inside this location."));
+    }
     if (body.truncated) rows.push(make("p", "folder-state", "Showing the first 500 folders."));
     list.replaceChildren(...rows);
     list.removeAttribute("aria-busy");
-    selectButton.disabled = false;
   }
 
   function folderRow(path, label, kind) {
     const button = make("button", `folder-row is-${kind}`);
     button.type = "button";
-    button.dataset.path = path;
+    if (path) button.dataset.path = path;
+    else button.disabled = true;
     button.setAttribute("aria-label", kind === "up" ? "Up to parent folder" : `Open folder ${label}`);
     const icon = make("span", "folder-row-icon", kind === "up" ? "↰" : "▱");
     icon.setAttribute("aria-hidden", "true");
@@ -2120,7 +2278,7 @@
 
   function handleFolderKeys(event) {
     if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
-    const rows = Array.from(event.currentTarget.querySelectorAll(".folder-row"));
+    const rows = Array.from(event.currentTarget.querySelectorAll(".folder-row:not(:disabled)"));
     if (!rows.length) return;
     event.preventDefault();
     const index = rows.indexOf(document.activeElement);
@@ -2143,7 +2301,7 @@
       selected.title = picker.selected;
     }
     if (pathInput) pathInput.value = picker.selected;
-    if (nameInput && (!picker.nameDirty || !nameInput.value)) nameInput.value = picker.currentName;
+    if (nameInput) nameInput.value = picker.currentName;
     elements.dialogSubmit.disabled = false;
   }
 
@@ -2201,6 +2359,7 @@
         state.activeId = null;
         state.activeWorkspaceId = String(body.workspace.id);
         state.ensureAttempted.delete(state.activeWorkspaceId);
+        state.expanded.add(state.activeWorkspaceId);
       }
       if (kind === "terminal-delete" && terminal) removeTerminalSession(terminal.id);
       if (kind === "workspace-delete" && workspace) {
@@ -2236,7 +2395,7 @@
     session.outputParts.length = 0;
     session.renderQueue.length = 0;
     try { session.socket?.close(1000, "client closed"); } catch (_) { /* already closed */ }
-    try { session.touchCleanup?.(); } catch (_) { /* already removed */ }
+    try { session.view?.dispose(); } catch (_) { /* already removed */ }
     try { session.linkCleanup?.(); } catch (_) { /* already removed */ }
     window.WebTermLinks.hide();
     try { session.term.dispose(); } catch (_) { /* already disposed */ }

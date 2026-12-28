@@ -26,9 +26,24 @@ async fn query_port_dispatch(State(state): State<AppState>, mut request: Request
             if let Ok(path)=crate::query_proxy::upstream(request.uri()) {if let Ok(uri)=path.parse(){*request.uri_mut()=uri;}}
             return next.run(request).await;
         }
+        if let Some(location)=crate::query_proxy::canonical(request.uri(),request.headers(),port) {
+            return (StatusCode::TEMPORARY_REDIRECT,[(header::LOCATION,location)]).into_response();
+        }
         let path=match crate::query_proxy::upstream(request.uri()){Ok(p)=>p,Err(e)=>return (StatusCode::BAD_REQUEST,e).into_response()};
         request.extensions_mut().insert(crate::query_proxy::Target {port,path});
-        return browser_port_proxy(State(state),request).await;
+        let navigation=crate::query_proxy::navigation(request.headers());
+        // Pages cannot send a session header. Signing in here grants the preview cookie.
+        if navigation && request.method()==Method::GET && !preview_authorized(&state,request.headers()) {
+            return html_response(LOGIN_HTML,"text/html; charset=utf-8");
+        }
+        let secure=forwarded_https(request.headers());
+        let mut response=browser_port_proxy(State(state),request).await;
+        if navigation {
+            if let Ok(value)=HeaderValue::from_str(&crate::query_proxy::cookie(port,secure)) {
+                response.headers_mut().append(header::SET_COOKIE,value);
+            }
+        }
+        return response;
     }
     next.run(request).await
 }
@@ -48,10 +63,41 @@ fn bearer_authorized(state: &AppState, headers: &HeaderMap) -> bool {
         .is_some_and(|value| bool::from(value.as_bytes().ct_eq(expected.as_bytes())))
 }
 
+/// Only proves that this browser may open previews; the console and its API ignore it.
+const PREVIEW_COOKIE: &str = "webterm_preview";
+
+fn forwarded_https(headers: &HeaderMap) -> bool {
+    headers.get("x-forwarded-proto").is_some_and(|v| v == "https")
+}
+
+fn preview_authorized(state: &AppState, headers: &HeaderMap) -> bool {
+    bearer_authorized(state, headers) || current_session(state, headers).is_some() || preview_cookie(state, headers)
+}
+
+fn preview_cookie(state: &AppState, headers: &HeaderMap) -> bool {
+    let Some(value) = crate::query_proxy::cookie_value(headers, PREVIEW_COOKIE) else { return false };
+    let now = Instant::now();
+    lock(&state.browser_auth.sessions).values().any(|session| {
+        session.expires_at > now && bool::from(session.preview_token.as_bytes().ct_eq(value.as_bytes()))
+    })
+}
+
+/// Lets the signed-in browser open `?proxyport=` pages until its session ends.
+async fn allow_previews(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Some(response) = mutation_rejection(&state, &headers) { return response; }
+    let Some((id, _, expires_in)) = current_session(&state, &headers) else { return StatusCode::UNAUTHORIZED.into_response() };
+    let Some(token) = lock(&state.browser_auth.sessions).get(&id).map(|s| s.preview_token.clone()) else {
+        return StatusCode::UNAUTHORIZED.into_response();
+    };
+    let cookie = format!("{PREVIEW_COOKIE}={token}; Path=/; Max-Age={expires_in}; HttpOnly; SameSite=Strict{}",
+        if forwarded_https(&headers) { "; Secure" } else { "" });
+    (StatusCode::NO_CONTENT, [(header::SET_COOKIE, cookie), (header::CACHE_CONTROL, "no-store".into())]).into_response()
+}
+
 async fn browser_port_proxy(State(state): State<AppState>, mut request: Request<Body>) -> Response {
     let bearer = bearer_authorized(&state, request.headers());
     let session = current_session(&state, request.headers());
-    if !bearer && session.is_none() {
+    if !bearer && session.is_none() && !preview_cookie(&state, request.headers()) {
         return (StatusCode::UNAUTHORIZED, "Sign in to WebTerm before opening a runtime port").into_response();
     }
     let headers = request.headers();

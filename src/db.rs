@@ -14,7 +14,10 @@ use crate::config::Config;
 const MIGRATION_1: &str = include_str!("../migrations/001_workspaces.sql");
 const MIGRATION_2: &str = include_str!("../migrations/002_terminals.sql");
 const MIGRATION_3: &str = include_str!("../migrations/003_terminal_stopped_at.sql");
+const MIGRATION_4: &str = include_str!("../migrations/004_workspace_last_opened.sql");
 const STOPPED_TERMINAL_RETENTION_SECONDS: i64 = 5 * 60 * 60;
+/// Workspaces not opened from the web UI or MCP for this long are closed.
+pub const INACTIVE_WORKSPACE_SECONDS: i64 = 3 * 24 * 60 * 60;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Workspace {
@@ -135,7 +138,7 @@ impl Database {
         let version: i64 = transaction
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .context("read database schema version")?;
-        if version > 3 {
+        if version > 4 {
             bail!("database schema version {version} is newer than this binary supports")
         }
         if version < 1 {
@@ -150,6 +153,10 @@ impl Database {
             transaction.execute_batch(MIGRATION_3)?;
             transaction.pragma_update(None, "user_version", 3)?;
         }
+        if version < 4 {
+            transaction.execute_batch(MIGRATION_4)?;
+            transaction.pragma_update(None, "user_version", 4)?;
+        }
         transaction.commit().context("commit database migrations")?;
         Ok(())
     }
@@ -159,7 +166,7 @@ impl Database {
         let now = unix_timestamp()?;
         self.connection
             .execute(
-                "INSERT INTO workspaces (name, path, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)",
+                "INSERT INTO workspaces (name, path, created_at, updated_at, last_opened_at) VALUES (?1, ?2, ?3, ?3, ?3)",
                 params![name, path_to_text(path)?, now],
             )
             .with_context(|| format!("create workspace {name:?}"))?;
@@ -193,6 +200,7 @@ impl Database {
                 )
                 .optional()?
             {
+                self.touch_workspace(found.id)?;
                 return Ok(found);
             }
             let name = if attempt == 0 {
@@ -205,7 +213,7 @@ impl Database {
                 )
             };
             let now = unix_timestamp()?;
-            self.connection.execute("INSERT OR IGNORE INTO workspaces(name,path,created_at,updated_at) VALUES(?1,?2,?3,?3)",params![name,text,now])?;
+            self.connection.execute("INSERT OR IGNORE INTO workspaces(name,path,created_at,updated_at,last_opened_at) VALUES(?1,?2,?3,?3,?3)",params![name,text,now])?;
         }
         self.connection
             .query_row(
@@ -273,6 +281,52 @@ impl Database {
         self.workspace_by_id(current.id)
     }
 
+    /// Records that the web UI or an MCP client opened this workspace.
+    pub fn touch_workspace(&self, id: i64) -> Result<()> {
+        self.connection.execute(
+            "UPDATE workspaces SET last_opened_at = ?1 WHERE id = ?2",
+            params![unix_timestamp()?, id],
+        )?;
+        Ok(())
+    }
+
+    /// Closes workspaces nobody opened for [`INACTIVE_WORKSPACE_SECONDS`].
+    ///
+    /// Only the database records go: the folder on disk is untouched. A
+    /// workspace with a running or starting terminal is kept open.
+    pub fn close_inactive_workspaces(&mut self) -> Result<Vec<Workspace>> {
+        self.close_workspaces_idle_since(
+            unix_timestamp()?.saturating_sub(INACTIVE_WORKSPACE_SECONDS),
+        )
+    }
+
+    fn close_workspaces_idle_since(&mut self, cutoff: i64) -> Result<Vec<Workspace>> {
+        let transaction = self
+            .connection
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let closed = {
+            let mut statement = transaction.prepare(
+                "SELECT id, name, path, created_at, updated_at FROM workspaces w
+                 WHERE COALESCE(last_opened_at, created_at) <= ?1
+                   AND NOT EXISTS (SELECT 1 FROM terminals t
+                                   WHERE t.workspace_id = w.id
+                                     AND t.status IN ('running', 'starting'))",
+            )?;
+            statement
+                .query_map([cutoff], workspace_from_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for workspace in &closed {
+            transaction.execute(
+                "DELETE FROM terminals WHERE workspace_id = ?1",
+                [workspace.id],
+            )?;
+            transaction.execute("DELETE FROM workspaces WHERE id = ?1", [workspace.id])?;
+        }
+        transaction.commit()?;
+        Ok(closed)
+    }
+
     pub fn remove_workspace(&self, selector: &str) -> Result<Workspace> {
         let workspace = self.workspace(selector)?;
         self.connection
@@ -316,8 +370,8 @@ impl Database {
         };
         let name = (1..=u64::MAX)
             .find(|number| !used.contains(number))
-            .context("no default terminal names remain")?
-            .to_string();
+            .map(|number| format!("{number:03}"))
+            .context("no default terminal names remain")?;
         let now = unix_timestamp()?;
         let tmux_session = new_native_session_id();
         transaction
@@ -369,7 +423,8 @@ impl Database {
         let existing = transaction
             .query_row(
                 "SELECT id, workspace_id, name, tmux_session, status, created_at, updated_at
-                 FROM terminals WHERE workspace_id = ?1 AND name = 'term1' COLLATE NOCASE",
+                 FROM terminals WHERE workspace_id = ?1 AND name IN ('001', 'term1') COLLATE NOCASE
+                 ORDER BY name LIMIT 1",
                 [workspace_id],
                 terminal_from_row,
             )
@@ -386,7 +441,7 @@ impl Database {
             let tmux_session = new_native_session_id();
             transaction.execute(
                 "INSERT INTO terminals (workspace_id, name, tmux_session, status, created_at, updated_at)
-                 VALUES (?1, 'term1', ?2, 'starting', ?3, ?3)",
+                 VALUES (?1, '001', ?2, 'starting', ?3, ?3)",
                 params![workspace_id, tmux_session, now],
             )?;
             (transaction.last_insert_rowid(), false)
@@ -408,7 +463,12 @@ impl Database {
     }
 
     pub fn terminal(&self, workspace_id: i64, selector: &str) -> Result<Terminal> {
-        if let Ok(id) = selector.parse::<i64>() {
+        // IDs have no leading zero; `001` is a default terminal name.
+        if let Some(id) = selector
+            .parse::<i64>()
+            .ok()
+            .filter(|_| !selector.starts_with('0'))
+        {
             let terminal = self.terminal_by_id(id)?;
             if terminal.workspace_id == workspace_id {
                 return Ok(terminal);
@@ -442,12 +502,12 @@ impl Database {
         let (query, parameter) = match workspace_id {
             Some(id) => (
                 "SELECT id, workspace_id, name, tmux_session, status, created_at, updated_at
-                 FROM terminals WHERE workspace_id = ?1 ORDER BY name COLLATE NOCASE",
+                 FROM terminals WHERE workspace_id = ?1 ORDER BY created_at, id",
                 Some(id),
             ),
             None => (
                 "SELECT id, workspace_id, name, tmux_session, status, created_at, updated_at
-                 FROM terminals ORDER BY workspace_id, name COLLATE NOCASE",
+                 FROM terminals ORDER BY workspace_id, created_at, id",
                 None,
             ),
         };
@@ -570,11 +630,12 @@ pub fn canonical_workspace_path(config: &Config, path: &Path) -> Result<PathBuf>
 }
 
 pub fn canonical_workspace_roots(config: &Config) -> Result<Vec<PathBuf>> {
-    if config.workspace_roots.is_empty() {
-        bail!("no workspace_roots are configured")
-    }
-    config
-        .workspace_roots
+    let roots = if config.workspace_roots.is_empty() {
+        vec![PathBuf::from("/")]
+    } else {
+        config.workspace_roots.clone()
+    };
+    roots
         .iter()
         .map(|root| {
             let canonical = root
@@ -687,6 +748,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn inactive_workspaces_close_unless_a_terminal_is_running() {
+        let directory = TempDir::new().unwrap();
+        let mut database = Database::open(&directory.path().join("webterm.db")).unwrap();
+        let idle = database.create_workspace("idle", Path::new("/tmp/idle")).unwrap();
+        let busy = database.create_workspace("busy", Path::new("/tmp/busy")).unwrap();
+        let fresh = database.create_workspace("fresh", Path::new("/tmp/fresh")).unwrap();
+        let stopped = database.reserve_terminal(idle.id, "old").unwrap();
+        database.set_terminal_status(stopped.id, "stopped").unwrap();
+        let running = database.reserve_terminal(busy.id, "live").unwrap();
+        database.set_terminal_status(running.id, "running").unwrap();
+        database
+            .connection
+            .execute(
+                "UPDATE workspaces SET last_opened_at = 100 WHERE id IN (?1, ?2)",
+                [idle.id, busy.id],
+            )
+            .unwrap();
+
+        let closed = database.close_workspaces_idle_since(1_000).unwrap();
+        assert_eq!(closed.iter().map(|w| w.id).collect::<Vec<_>>(), [idle.id]);
+        assert!(database.workspace_by_id(idle.id).is_err());
+        assert!(database.terminal_by_id(stopped.id).is_err());
+        assert!(database.workspace_by_id(busy.id).is_ok());
+        assert!(database.workspace_by_id(fresh.id).is_ok());
+
+        database.touch_workspace(busy.id).unwrap();
+        database.set_terminal_status(running.id, "stopped").unwrap();
+        assert!(database.close_inactive_workspaces().unwrap().is_empty());
+    }
+
+    #[test]
     fn workspace_crud_is_case_insensitively_named() {
         let temp = TempDir::new().unwrap();
         let database = Database::open(&temp.path().join("state.db")).unwrap();
@@ -780,23 +872,31 @@ mod tests {
                 .reserve_default_terminal(workspace.id)
                 .unwrap()
                 .name,
-            "1"
+            "001"
         );
+        assert_eq!(database.terminal(workspace.id, "001").unwrap().id, 1);
         database.reserve_terminal(workspace.id, "3").unwrap();
         assert_eq!(
             database
                 .reserve_default_terminal(workspace.id)
                 .unwrap()
                 .name,
-            "2"
+            "002"
         );
+        let order: Vec<_> = database
+            .list_terminals(Some(workspace.id))
+            .unwrap()
+            .into_iter()
+            .map(|terminal| terminal.name)
+            .collect();
+        assert_eq!(order, ["001", "3", "002"], "creation order");
         database.rename_terminal(1, "renamed").unwrap();
         assert_eq!(
             database
                 .reserve_default_terminal(workspace.id)
                 .unwrap()
                 .name,
-            "1"
+            "001"
         );
     }
 
@@ -844,7 +944,7 @@ mod tests {
         );
         assert!(reservations.iter().all(|reservation| {
             reservation.terminal.id == reservations[0].terminal.id
-                && reservation.terminal.name == "term1"
+                && reservation.terminal.name == "001"
         }));
 
         let mut database = Database::open(&database_path).unwrap();

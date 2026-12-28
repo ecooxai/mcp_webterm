@@ -63,6 +63,15 @@
       entry.path.slice(root.replace(/\/$/, "").length + 1);
     return `/api/v1/files/raw/${encodeURIComponent(ws.id)}/${String(relative).split("/").map(encodeURIComponent).join("/")}`;
   }
+  // A URL that works without the session header: for sandboxed HTML pages, and
+  // for every file where plain HTTP leaves the browser without a service worker.
+  async function siteURL(ws, info) {
+    const { body } = await ctx.request("/files/site", {
+      method: "POST",
+      json: { workspace_id: String(ws.id), path: info.path },
+    });
+    return body.url;
+  }
   function icon(kind) {
     return (
       {
@@ -208,6 +217,10 @@
     ctx.state.expanded.add(id);
     if (m.mode === "terminals") m.unread = false;
     ctx.renderNavigation();
+  }
+  function showFiles(id) {
+    const m = models.get(id);
+    if (m) m.mode = "files";
   }
   function togglePath(id) {
     const m = models.get(id);
@@ -576,6 +589,8 @@
   }
   async function openLarge(ws, entry) {
     const key = `${ws.id}:${entry.path}`;
+    const known = selected?.key === key ? selected.info : null;
+    closeMini();
     showViewer();
     const stack = viewer.querySelector(".file-preview-stack");
     if (history.has(key)) {
@@ -591,10 +606,7 @@
     viewer.scrollTop = 0;
     updateTabs();
     try {
-      const info =
-        selected?.key === key && selected.info
-          ? selected.info
-          : await metadata(ws, entry);
+      const info = known || (await metadata(ws, entry));
       const ready = previewCard(ws, info, false);
       card.replaceChildren(...ready.childNodes);
       card.dataset.kind = info.kind;
@@ -655,7 +667,17 @@
     detail.append(link);
     header.append(path, detail);
     const body = el("div", "preview-card-body"),
-      url = rawURL(ws, info);
+      source = navigator.serviceWorker
+        ? Promise.resolve(rawURL(ws, info))
+        : siteURL(ws, info);
+    const failed = (message) =>
+      body.append(el("p", "preview-message is-error", message));
+    source.then(
+      (url) => (link.href = url),
+      (error) => failed(error.message || "Preview unavailable"),
+    );
+    const load = (node) =>
+      source.then((url) => node.setAttribute("src", url), () => {});
     if (info.kind === "text") {
       const pre = el("pre", "file-text-preview");
       pre.append(el("code", "", info.text || ""));
@@ -672,7 +694,7 @@
       const img = el("img", "file-image-preview");
       img.alt = info.name;
       img.loading = "lazy";
-      img.src = url;
+      load(img);
       img.addEventListener("error", () =>
         body.append(
           el(
@@ -686,12 +708,12 @@
       img.addEventListener("load", () =>
         facts.set("Resolution", `${img.naturalWidth} × ${img.naturalHeight}`),
       );
-      body.append(img, facts.node);
+      body.append(small ? img : zoomable(img), facts.node);
     } else if (info.kind === "audio" || info.kind === "video") {
       const media = el(info.kind, "file-media-preview");
       media.controls = true;
       media.preload = "metadata";
-      media.src = url;
+      load(media);
       if (info.kind === "video") media.playsInline = true;
       media.addEventListener("error", () =>
         body.append(
@@ -712,21 +734,12 @@
             facts.set("Bitrate", `≈ ${bitrate((info.size * 8) / media.duration)}`);
         }
       });
-      body.append(media, facts.node);
+      body.append(small || info.kind === "audio" ? media : zoomable(media), facts.node);
     } else if (info.kind === "html") {
-      const iframe = el("iframe", "file-html-preview");
-      iframe.title = `HTML preview: ${info.name}`;
-      iframe.setAttribute("sandbox", "allow-same-origin");
-      iframe.referrerPolicy = "no-referrer";
-      iframe.loading = "lazy";
-      iframe.src = url;
-      body.append(
-        iframe,
-        el("p", "preview-safety", "HTML preview · scripts and forms disabled"),
-      );
+      body.append(htmlFrame(ws, info));
     } else if (info.kind === "model") {
       const model = el("model-viewer", "file-model-preview");
-      model.setAttribute("src", url);
+      load(model);
       model.setAttribute("alt", info.name);
       model.setAttribute("camera-controls", "");
       model.setAttribute("touch-action", "pan-y");
@@ -765,6 +778,121 @@
       detail.append(collapse);
     }
     return card;
+  }
+  const pages = new Map();
+  // Unload pages nobody can see, so they stop using the CPU, sound and camera.
+  const pageObserver = new ResizeObserver((entries) => {
+    for (const entry of entries) pages.get(entry.target)?.();
+  });
+  document.addEventListener("visibilitychange", () => {
+    for (const [holder, sync] of pages)
+      if (holder.isConnected) sync();
+  });
+  function htmlFrame(ws, info) {
+    const holder = el("div", "file-html-preview");
+    let shown = false;
+    pages.set(holder, async () => {
+      const visible =
+        !document.hidden && holder.isConnected && holder.clientHeight > 0;
+      if (visible === shown) return;
+      shown = visible;
+      if (!visible) {
+        holder.replaceChildren();
+        if (!holder.isConnected) {
+          pageObserver.unobserve(holder);
+          pages.delete(holder);
+        }
+        return;
+      }
+      try {
+        const url = await siteURL(ws, info);
+        if (!shown) return;
+        const iframe = el("iframe");
+        iframe.title = `HTML preview: ${info.name}`;
+        iframe.setAttribute(
+          "sandbox",
+          "allow-scripts allow-forms allow-modals allow-popups allow-downloads allow-pointer-lock allow-presentation",
+        );
+        iframe.allow = [
+          "camera", "microphone", "geolocation", "autoplay", "fullscreen",
+          "clipboard-write", "display-capture", "encrypted-media",
+          "picture-in-picture", "gamepad", "accelerometer", "gyroscope",
+          "magnetometer", "screen-wake-lock", "web-share",
+        ].map((name) => `${name} *`).join("; ");
+        iframe.referrerPolicy = "no-referrer";
+        iframe.src = url;
+        holder.replaceChildren(iframe);
+      } catch (error) {
+        shown = false;
+        holder.replaceChildren(
+          el("p", "preview-message is-error", error.message || "Preview unavailable"),
+        );
+      }
+    });
+    pageObserver.observe(holder);
+    return holder;
+  }
+  const ZOOMS = [0.05, 0.1, 0.2, 0.35, 0.5, 0.75, 1, 1.5, 2, 3, 4, 8];
+  const zoomIcon = (path) =>
+    `<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5M7.5 10.5h6${path}"/></svg>`;
+  // Shows an image or video at 100%, or at 50%, 20%… when that is what fits.
+  function zoomable(media) {
+    const frame = el("div", "media-zoom"),
+      stage = el("div", "media-stage"),
+      bar = el("div", "media-zoom-bar"),
+      level = button("100%", "media-zoom-level", () => {
+        chosen = false;
+        fit();
+      });
+    let zoom = 1,
+      chosen = false;
+    const size = () => [
+      media.naturalWidth || media.videoWidth || 0,
+      media.naturalHeight || media.videoHeight || 0,
+    ];
+    const apply = (next) => {
+      const [width] = size();
+      if (!width) return;
+      const x = (stage.scrollLeft + stage.clientWidth / 2) / stage.scrollWidth,
+        y = (stage.scrollTop + stage.clientHeight / 2) / stage.scrollHeight;
+      zoom = next;
+      media.style.width = `${width * zoom}px`;
+      level.textContent = `${Math.round(zoom * 100)}%`;
+      zoomOut.disabled = zoom <= ZOOMS[0];
+      zoomIn.disabled = zoom >= ZOOMS.at(-1);
+      stage.scrollLeft = x * stage.scrollWidth - stage.clientWidth / 2;
+      stage.scrollTop = y * stage.scrollHeight - stage.clientHeight / 2;
+    };
+    const fit = () => {
+      const [width, height] = size();
+      if (chosen || !width || !frame.clientWidth) return;
+      const room = parseFloat(getComputedStyle(stage).maxHeight) || Infinity;
+      apply(
+        [1, 0.5, 0.2, 0.1].find(
+          (z) => width * z <= frame.clientWidth && height * z <= room,
+        ) || ZOOMS[0],
+      );
+    };
+    const step = (label, path, pick) => {
+      const b = button("", "", () => {
+        chosen = true;
+        apply(pick() ?? zoom);
+      });
+      b.innerHTML = zoomIcon(path);
+      b.title = label;
+      b.setAttribute("aria-label", label);
+      return b;
+    };
+    const zoomOut = step("Zoom out", "", () => ZOOMS.findLast((z) => z < zoom)),
+      zoomIn = step("Zoom in", "M10.5 7.5v6", () => ZOOMS.find((z) => z > zoom));
+    level.title = "Fit to viewer";
+    media.addEventListener("load", fit);
+    media.addEventListener("loadedmetadata", fit);
+    new ResizeObserver(fit).observe(frame);
+    bar.append(zoomOut, level, zoomIn);
+    stage.append(media);
+    frame.append(stage, bar);
+    return frame;
   }
   function bitrate(bps) {
     return bps >= 1e6 ? `${(bps / 1e6).toFixed(2)} Mbps` : `${Math.round(bps / 1e3)} kbps`;
@@ -859,6 +987,7 @@
     pane,
     updateWorkspace,
     toggleMode,
+    showFiles,
     togglePath,
     copyPath,
     refresh,

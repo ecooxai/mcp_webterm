@@ -36,7 +36,8 @@
     const surface = session.surface;
     let down = null;
     const pointerDown = (event) => {
-      down = event.button === 0 ? { x: event.clientX, y: event.clientY } : null;
+      // A click that only clears a text selection opens nothing.
+      down = event.button === 0 && !session.view.hasSelection() ? { x: event.clientX, y: event.clientY } : null;
     };
     const click = (event) => {
       const start = down;
@@ -44,7 +45,7 @@
       if (!start || event.button !== 0 || event.detail > 1) return;
       if (event.shiftKey || event.altKey || event.ctrlKey || event.metaKey) return;
       if (Math.hypot(event.clientX - start.x, event.clientY - start.y) > CLICK_SLOP_PX) return;
-      if (!event.target.closest?.(".xterm-screen")) return;
+      if (!event.target.closest?.(".terminal-text")) return;
       const hit = hitTest(session, event);
       // Clicking text that is neither a URL nor a path dismisses any open preview.
       if (!hit) {
@@ -68,18 +69,6 @@
     };
   }
 
-  function cellAt(session, event) {
-    const screen = session.surface.querySelector(".xterm-screen");
-    if (!screen) return null;
-    const rect = screen.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return null;
-    const { cols, rows } = session.term;
-    const column = Math.floor((event.clientX - rect.left) / rect.width * cols);
-    const row = Math.floor((event.clientY - rect.top) / rect.height * rows);
-    if (column < 0 || column >= cols || row < 0 || row >= rows) return null;
-    return { column, row: session.term.buffer.active.viewportY + row };
-  }
-
   // Joins soft-wrapped rows so a long path or URL is read as one string.
   function logicalLine(buffer, row, column) {
     let start = row;
@@ -98,7 +87,7 @@
   }
 
   function hitTest(session, event) {
-    const cell = cellAt(session, event);
+    const cell = session.view.cellAt(event);
     if (!cell) return null;
     const { text, offset, start } = logicalLine(session.term.buffer.active, cell.row, cell.column);
     if (offset < 0 || offset >= text.length || /\s/.test(text[offset])) return null;

@@ -9,8 +9,15 @@ permissions:
   contents: write
 
 jobs:
-  linux-x86_64:
-    runs-on: ubuntu-latest
+  build:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            arch: x86_64
+          - runner: ubuntu-22.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -21,13 +28,31 @@ jobs:
       - name: Build release
         run: cargo build --release --locked
 
-      - name: Prepare assets
+      - name: Prepare asset
         shell: bash
         run: |
           set -euo pipefail
+          test "$(target/release/webterm --version)" = "webterm ${GITHUB_REF_NAME#v}"
           mkdir -p release
-          install -m 0755 target/release/webterm release/webterm-linux-x86_64
-          (cd release && sha256sum webterm-linux-x86_64 > SHA256SUMS)
+          install -m 0755 target/release/webterm release/webterm-linux-${{ matrix.arch }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: webterm-linux-${{ matrix.arch }}
+          path: release/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release
+          merge-multiple: true
 
       - name: Publish GitHub Release
         env:
@@ -35,9 +60,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          gh release create "${GITHUB_REF_NAME}" \
-            release/webterm-linux-x86_64 \
-            release/SHA256SUMS \
+          awk -v v="${GITHUB_REF_NAME#v}" '/^## /{on=($2==v)} on' CHANGELOG.md > notes.md
+          test -s notes.md
+          (cd release && chmod 755 webterm-linux-* && sha256sum webterm-linux-* > SHA256SUMS)
+          gh release create "${GITHUB_REF_NAME}" release/* \
             --repo "${GITHUB_REPOSITORY}" \
             --title "WebTerm ${GITHUB_REF_NAME}" \
-            --generate-notes
+            --notes-file notes.md

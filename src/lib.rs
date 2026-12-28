@@ -42,5 +42,7 @@ pub mod output_preview;
 
 pub mod autoboot;
 
+pub mod desktop;
+
 #[cfg(target_os = "linux")]
 mod computer_use;
